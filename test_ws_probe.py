@@ -1,4 +1,4 @@
-"""Offline regression tests for Alhakimi V1.5.3 WebSocket diagnostics."""
+"""Offline regression tests for Alhakimi V1.5.5 WebSocket diagnostics."""
 import gzip
 import json
 import unittest
@@ -192,6 +192,98 @@ class WebSocketDiagnosticTests(unittest.TestCase):
                 data = json.loads(write.call_args.args[0])
                 self.assertEqual(data['passed'], expected == 0)
                 self.assertFalse(data['production_alerts'])
+
+
+class MultiSymbolTests(unittest.TestCase):
+    def setUp(self):
+        self.hour = 200*s.HOUR
+        self.now = self.hour+20_000
+        self.report = w.fresh_report(120, w.SYMBOLS_10)
+        self.latest = {}
+        self.ws = Mock()
+        self.topics = [x+'@kline_1h' for x in w.SYMBOLS_10]+[w.TRADE]
+        self.requested = {str(i): t for i,t in enumerate(self.topics)}
+        self.rows = [{'time': i*s.HOUR, 'close': str(100+i%7)} for i in range(1,201)]
+        silence = patch.object(w, 'log')
+        silence.start()
+        self.addCleanup(silence.stop)
+
+    def fill_gate(self):
+        self.report.update(acknowledgements=dict.fromkeys(self.topics, True),
+                           candle_frames=dict.fromkeys(w.SYMBOLS_10, 2),
+                           valid_updates=dict.fromkeys(w.SYMBOLS_10, 1),
+                           rsi6=dict.fromkeys(w.SYMBOLS_10, 50.0),
+                           last_update_age_seconds=dict.fromkeys(w.SYMBOLS_10, 1),
+                           connections=1, ping=2, pong=2, trade_frames=10,
+                           same_hour=True, collection_seconds=120.1)
+
+    def test_default_pilot_preserved(self):
+        self.assertEqual(tuple(w.fresh_report(60)['candle_frames']), w.SYMBOLS)
+        self.assertEqual(len(w.SYMBOLS_10), 10)
+        self.assertEqual(len(set(w.SYMBOLS_10)), 10)
+
+    def test_all_ten_frames_and_acknowledgements(self):
+        for req in self.requested:
+            w.handle_frame(self.ws, json.dumps({'code':0,'id':req}), self.report,
+                           self.requested,self.latest,self.now)
+        for symbol in w.SYMBOLS_10:
+            raw = json.dumps({'code':0,'dataType':symbol+'@kline_1h','s':symbol,
+                              'data':[{'T':self.hour,'c':'109'}]})
+            for _ in range(2):
+                w.handle_frame(self.ws,gzip.compress(raw.encode()),self.report,
+                               self.requested,self.latest,self.now)
+        self.assertEqual(self.report['candle_frames'],dict.fromkeys(w.SYMBOLS_10,2))
+        self.assertEqual(set(self.latest),set(w.SYMBOLS_10))
+        self.assertEqual(len(self.report['acknowledgements']),11)
+        self.assertEqual(self.report['invalid_updates'],0)
+
+    def test_rest_validates_all_ten(self):
+        self.latest.update({x:({'time':self.hour,'close':'109'},self.now) for x in w.SYMBOLS_10})
+        with patch.object(s,'bingx',return_value=self.rows) as api:
+            w.validate_rest(self.latest,self.report)
+        self.assertEqual(api.call_count,10)
+        self.assertEqual({c.kwargs['symbol'] for c in api.call_args_list},set(w.SYMBOLS_10))
+        self.assertEqual(self.report['valid_updates'],dict.fromkeys(w.SYMBOLS_10,1))
+        self.assertTrue(all(0<=x<=100 for x in self.report['rsi6'].values()))
+
+    def test_complete_gate(self):
+        self.fill_gate()
+        self.assertTrue(w.scale_gate(self.report))
+        self.assertTrue(all(self.report['scale_checks'].values()))
+
+    def test_gate_rejects_missing_ack(self):
+        self.fill_gate()
+        self.report['acknowledgements'].pop(self.topics[-1])
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['all_acknowledged'])
+
+    def test_gate_rejects_missing_or_stale_symbol(self):
+        self.fill_gate()
+        self.report['candle_frames']['SOL-USDT']=0
+        self.report['last_update_age_seconds']['DOT-USDT']=31
+        self.report['valid_updates']['ETH-USDT']=0
+        self.assertFalse(w.scale_gate(self.report))
+        for key in ('all_symbols_streaming','all_symbols_fresh','all_rsi_validated'):
+            self.assertFalse(self.report['scale_checks'][key])
+
+    def test_gate_rejects_errors_and_short_or_cross_hour_session(self):
+        self.fill_gate()
+        self.report.update(disconnects=1,pong=1,same_hour=False,collection_seconds=119)
+        self.assertFalse(w.scale_gate(self.report))
+        for key in ('no_errors','heartbeat_ok','same_hour','duration_ok'):
+            self.assertFalse(self.report['scale_checks'][key])
+
+    def test_run_reports_coverage_and_fails_closed(self):
+        with patch.object(w,'collect',return_value={}), \
+             patch.object(w,'validate_rest'), \
+             patch.object(s,'summarize_metrics',return_value={}), \
+             patch.object(w.Path,'write_text') as write, patch('builtins.print'):
+            self.assertEqual(w.run(120,w.SYMBOLS_10),1)
+        data=json.loads(write.call_args.args[0])
+        self.assertEqual(data['ws_coverage_pct'],0)
+        self.assertEqual(data['rsi_coverage_pct'],0)
+        self.assertFalse(data['passed'])
+        self.assertFalse(data['production_alerts'])
 
 
 if __name__ == '__main__':
