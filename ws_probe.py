@@ -1,4 +1,4 @@
-"""V1.5.6.7 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.7.1 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import argparse
 import gzip
 import json
@@ -18,11 +18,15 @@ ROLLOVER_PRE_SECONDS = 120
 ROLLOVER_POST_MIN_SECONDS = 180
 ROLLOVER_POST_MAX_SECONDS = 300
 FRESHNESS_SECONDS = 30
+SCALE_PILOT_COUNTS = {'50-symbol': 50, '100-symbol': 100}
 
 
 
-def select_symbols_50():
-    """Keep the proven ten; add 40 active crypto contracts by quote volume."""
+def select_scale_symbols(count):
+    """Keep the proven ten; fill the requested pilot by quote volume."""
+    if count not in (50, 100):
+        raise ValueError('unsupported scale pilot size')
+    additional = count - len(SYMBOLS_10)
     contracts = s.bingx('/openApi/swap/v2/quote/contracts')
     tradfi = s.bingx('/openApi/swap/v1/quote/tradingSchedule')
     tickers = s.bingx('/openApi/swap/v2/quote/ticker')
@@ -46,9 +50,17 @@ def select_symbols_50():
         if math.isfinite(volume) and volume > 0:
             volumes[symbol] = volume
     candidates = sorted(volumes, key=lambda x: (-volumes[x], x))
-    if len(candidates) < 40:
-        raise ValueError('fewer than 40 eligible additional contracts')
-    return SYMBOLS_10 + tuple(candidates[:40])
+    if len(candidates) < additional:
+        raise ValueError(f'fewer than {additional} eligible additional contracts')
+    return SYMBOLS_10 + tuple(candidates[:additional])
+
+
+def select_symbols_50():
+    return select_scale_symbols(50)
+
+
+def select_symbols_100():
+    return select_scale_symbols(100)
 
 def log(message):
     print(f'{s.stamp(time.time())} WS {message}', flush=True)
@@ -165,8 +177,8 @@ def handle_frame(ws, raw, report, requested, latest, current):
             sample(report, 'trade', text)
             return
         if channel in tuple(symbol+'@kline_1h' for symbol in report['candle_frames']):
-            fifty = report.get('pilot') == '50-symbol'
-            result = candle_event(text, current, allow_previous=fifty)
+            scaled = report.get('pilot') in SCALE_PILOT_COUNTS
+            result = candle_event(text, current, allow_previous=scaled)
             if result is None:
                 raise ValueError('unexpected candle payload shape')
             symbol, row = result
@@ -181,7 +193,7 @@ def handle_frame(ws, raw, report, requested, latest, current):
             if prior is not None and (row['time'] < prior[0]['time'] or current < prior[1]):
                 raise ValueError('nonmonotonic candle observation')
             report['candle_frames'][symbol] += 1
-            if fifty:
+            if scaled:
                 counts = report['candle_frames_by_hour'].setdefault(str(row['time']), {})
                 counts[symbol] = counts.get(symbol, 0) + 1
                 report['latest_candle_hours'][symbol] = row['time']
@@ -214,7 +226,7 @@ class CollectionWindow:
     def __init__(self, seconds, report, start_wall, start_mono):
         self.report = report
         self.symbols = tuple(report['candle_frames'])
-        self.fifty = report.get('pilot') == '50-symbol'
+        self.scaled = report.get('pilot') in SCALE_PILOT_COUNTS
         self.first = s.hour(start_wall)
         self.boundary = self.first + s.HOUR
         self.boundary_mono = start_mono + (self.boundary - start_wall) / 1000
@@ -224,7 +236,7 @@ class CollectionWindow:
         self.max_end = self.boundary_mono + ROLLOVER_POST_MAX_SECONDS
 
     def remaining(self, now_wall, now_mono, latest):
-        if not self.fifty:
+        if not self.scaled:
             return max(0, self.deadline - now_mono)
         if s.hour(now_wall) > self.boundary:
             # A session spanning more than one boundary cannot be certified.
@@ -283,7 +295,7 @@ def collect(seconds, report):
                 ws.send(json.dumps({'id':req_id,'reqType':'sub','dataType':topic}))
                 report['subscriptions'][topic] = report['subscriptions'].get(topic, 0)+1
                 log('SUBMITTED '+topic+' id='+req_id)
-                if len(topics) == 51:
+                if len(topics) in (51, 101):
                     time.sleep(0.05)  # experimental pacing, not a documented limit
             while (left := remaining()) > 0:
                 ws.settimeout(min(5,max(.1,left)))
@@ -354,17 +366,17 @@ def validate_rest(latest, report):
                 continue
             row, observed = latest[symbol]
             # Keep only candles strictly before the observed hour, not future data.
-            fifty = report.get('pilot') == '50-symbol'
-            if fifty:
+            scaled = report.get('pilot') in SCALE_PILOT_COUNTS
+            if scaled:
                 history, recovery = anchored_history(symbol, row, observed)
             else:
                 rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
                 history = sorted((r for r in rows if int(r['time']) < row['time']), key=lambda r:int(r['time']))[-199:]
             _, _, value, count = s.validate_candles(history+[row], 0, observed)
-            if report.get('pilot') == '50-symbol' and count != 200:
-                raise ValueError(f'50-symbol pilot requires 200 candles, got {count}')
+            if report.get('pilot') in SCALE_PILOT_COUNTS and count != 200:
+                raise ValueError(f"{report['pilot']} pilot requires 200 candles, got {count}")
             report['rest'][symbol] = {'status':'ok','history_count':count}
-            if fifty:
+            if scaled:
                 report['rest'][symbol].update(reference_hour=row['time'], history_recovery=recovery)
             report['rsi6'][symbol] = value
             report['valid_updates'][symbol] = 1  # one latest observation validated per symbol
@@ -425,9 +437,9 @@ def hour_transition_checks(report, symbols):
 
 
 def scale_gate(report):
-    """Strict coverage, freshness and transport gates for 10 or 50 symbols."""
-    fifty = report.get('pilot') == '50-symbol'
-    symbols = tuple(report['candle_frames']) if fifty else SYMBOLS_10
+    """Strict coverage, freshness and transport gates for 10, 50 or 100 symbols."""
+    scaled = report.get('pilot') in SCALE_PILOT_COUNTS
+    symbols = tuple(report['candle_frames']) if scaled else SYMBOLS_10
     topics = [symbol+'@kline_1h' for symbol in symbols]+[TRADE]
     checks = {
         'all_acknowledged': all(report['acknowledgements'].get(t) is True for t in topics),
@@ -443,11 +455,11 @@ def scale_gate(report):
         'no_errors': not any(report.get(k) for k in ('invalid_updates','subscription_errors',
             'disconnects','connection_errors','fatal')),
     }
-    if not fifty:
+    if not scaled:
         checks['same_hour'] = report.get('same_hour') is True
-    if fifty:
+    if scaled:
         checks.update(hour_transition_checks(report, symbols))
-        checks['expected_symbol_set'] = (len(symbols) == 50 and
+        checks['expected_symbol_set'] = (len(symbols) == SCALE_PILOT_COUNTS[report['pilot']] and
             set(SYMBOLS_10) <= set(symbols) and set(report['valid_updates']) == set(symbols))
         checks['full_history'] = all(report['rest'].get(x, {}).get('history_count') == 200 for x in symbols)
     report['scale_checks'] = checks
@@ -456,8 +468,9 @@ def scale_gate(report):
 
 def run(seconds=60, symbols=SYMBOLS):
     symbols = tuple(symbols)
-    fifty = len(symbols) == 50 and len(set(symbols)) == 50 and symbols[:10] == SYMBOLS_10
-    if symbols not in (SYMBOLS, SYMBOLS_10) and not fifty:
+    scaled = (len(symbols) in (50, 100) and len(set(symbols)) == len(symbols)
+             and symbols[:10] == SYMBOLS_10)
+    if symbols not in (SYMBOLS, SYMBOLS_10) and not scaled:
         raise ValueError('unsupported pilot symbol set')
     multi = symbols != SYMBOLS
     report = fresh_report(seconds, symbols)
@@ -493,7 +506,7 @@ def run(seconds=60, symbols=SYMBOLS):
         report['passed'] = scale_gate(report) if multi else bool(
             all(report['valid_updates'].values()) and not any(report.get(k) for k in
             ('invalid_updates','subscription_errors','disconnects','connection_errors','fatal')))
-        if fifty:
+        if scaled:
             report['rollover_passed'] = bool(report.get('rollover_observed') and report['passed'])
             log(f"ROLLOVER observed={report.get('rollover_observed')} "
                 f"symbols={report.get('rollover_symbols')}/{len(symbols)} "
@@ -508,13 +521,13 @@ def run(seconds=60, symbols=SYMBOLS):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--symbols', type=int, choices=(2, 10, 50), default=2)
+    parser.add_argument('--symbols', type=int, choices=(2, 10, 50, 100), default=2)
     args = parser.parse_args()
-    if args.symbols == 50:
+    if args.symbols in (50, 100):
         try:
-            symbols = select_symbols_50()
+            symbols = select_symbols_50() if args.symbols == 50 else select_symbols_100()
         except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
-            report = {'pilot':'50-symbol', 'passed':False, 'production_alerts':False,
+            report = {'pilot':f'{args.symbols}-symbol', 'passed':False, 'production_alerts':False,
                       'selection_error':f'{type(exc).__name__}: {exc}'[:500],
                       'rest_metrics':s.summarize_metrics()}
             Path('ws_report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
