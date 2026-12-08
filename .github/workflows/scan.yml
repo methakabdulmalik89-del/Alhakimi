@@ -26,6 +26,8 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 55
+    env:
+      PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,6 +40,7 @@ jobs:
           restore-keys: candles-v12-
       - name: Unit tests
         run: |
+          python -m compileall -q scanner.py monitor.py ws_probe.py soak.py
           python -m unittest -v
           rm -f report.json ws_report.json continuity_report.json
       - name: WebSocket pilot (read only)
@@ -51,7 +54,7 @@ jobs:
           MODE: ${{ inputs.mode }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python scanner.py
+        run: python -u scanner.py
       - name: Persist alert state
         if: always() && inputs.mode == 'live'
         run: |
