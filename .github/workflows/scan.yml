@@ -1,0 +1,79 @@
+name: Alhakimi Scanner
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Execution mode
+        type: choice
+        options:
+          - audit
+          - telegram_test
+          - live
+          - ws_probe
+        default: audit
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alhakimi-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/cache/restore@v4
+        with:
+          path: candle_cache.json
+          key: candles-v12-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: candles-v12-
+      - name: Unit tests
+        run: |
+          python -m unittest -v
+          rm -f report.json ws_report.json continuity_report.json
+      - name: WebSocket pilot (read only)
+        if: inputs.mode == 'ws_probe'
+        run: |
+          pip install -r requirements.txt
+          python ws_probe.py
+      - name: Scan or test Telegram
+        if: inputs.mode != 'ws_probe'
+        env:
+          MODE: ${{ inputs.mode }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner.py
+      - name: Persist alert state
+        if: always() && inputs.mode == 'live'
+        run: |
+          if [ -f state.json ]; then
+            git config user.name 'alhakimi-bot'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add state.json
+            if ! git diff --cached --quiet; then
+              git commit -m 'Update alert state'
+              git push origin HEAD:main
+            fi
+          fi
+      - uses: actions/cache/save@v4
+        if: always() && hashFiles('candle_cache.json') != ''
+        with:
+          path: candle_cache.json
+          key: candles-v12-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: alhakimi-report-${{ github.run_id }}
+          path: |
+            report.json
+            ws_report.json
+          if-no-files-found: ignore
