@@ -11,6 +11,7 @@ on:
           - telegram_test
           - live
           - ws_probe
+          - ws_probe_10
         default: audit
         required: true
 
@@ -48,8 +49,13 @@ jobs:
         run: |
           pip install -r requirements.txt
           python ws_probe.py
+      - name: WebSocket 10-symbol pilot (read only)
+        if: inputs.mode == 'ws_probe_10'
+        run: |
+          pip install -r requirements.txt
+          python -u ws_probe.py --symbols 10
       - name: Scan or test Telegram
-        if: inputs.mode != 'ws_probe'
+        if: inputs.mode != 'ws_probe' && inputs.mode != 'ws_probe_10'
         env:
           MODE: ${{ inputs.mode }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
