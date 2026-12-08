@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from monitor import ScanMonitor
 
 BASE = 'https://open-api.bingx.com'
 HOUR = 3_600_000
@@ -90,32 +91,66 @@ def slow_down():
         NEXT = max(NEXT, time.monotonic() + 12)
 
 
+def event(level, message):
+    print(f'{datetime.now(TZ).isoformat(timespec="milliseconds")} {level} {message}', flush=True)
+
+
+def market_progress():
+    with CACHE_LOCK:
+        counters = {k: METRICS.get(k, 0) for k in (
+            'rest_attempts', 'rest_retries', 'rest_rate_limits', 'bulk_hits',
+            'incremental_hits', 'full_history_hits', 'bulk_fetch_failed')}
+    event('INFO', 'MARKET METRICS ' + ' '.join(f'{k.upper()}={v}' for k, v in counters.items()))
+
+
+def track_delivery(monitor, future):
+    # Callback runs on completion, without exposing symbol or credentials.
+    try:
+        status = future.result()
+    except Exception:
+        status = 'delivery_failed'
+    monitor.delivery_result(status)
+    counters = monitor.snapshot()['delivery']
+    event('INFO', 'DELIVERY ' + ' '.join(f'{k.upper()}={v}' for k, v in sorted(counters.items())))
+
+
 def bingx(path, **params):
     url = BASE + path + ('?' + urlencode(params) if params else '')
     last = 'unknown'
     for attempt in range(3):
         pace()
         count("rest_attempts")
+        if attempt:
+            count('rest_retries')
+            event('WARNING', f'BingX RETRY {attempt+1}/3 endpoint={path}')
+        request_start = time.monotonic()
         try:
-            req = Request(url, headers={'User-Agent': 'Alhakimi/1.3'})
+            req = Request(url, headers={'User-Agent': 'Alhakimi/1.4'})
             with urlopen(req, timeout=12) as response:
                 obj = json.load(response)
             code = str(obj.get('code'))
             if code == '0':
                 return obj['data']
             last = 'API ' + code
+            event('WARNING', f'BingX API code={code if code.isdecimal() else "unknown"} endpoint={path}')
             if code == '100410':
+                count('rest_rate_limits')
                 slow_down()
             elif code not in ('100500', '109500'):
                 raise RuntimeError(last)
         except HTTPError as e:
             last = f'HTTP {e.code}'
+            event('WARNING', f'BingX HTTP {e.code} endpoint={path}')
             if e.code == 429:
+                count('rest_rate_limits')
                 slow_down()
             elif e.code < 500:
                 raise RuntimeError(last) from None
         except (OSError, ValueError) as e:
             last = type(e).__name__
+            event('WARNING', f'BingX {last} endpoint={path}')
+        finally:
+            timing('rest_request_seconds', time.monotonic()-request_start)
         time.sleep(2 ** attempt)
     raise RuntimeError(last)
 
@@ -384,6 +419,7 @@ def main():
         raise ValueError('invalid ticker list')
     volumes = {r['symbol']: r.get('quoteVolume') for r in tickers}
     HISTORY = {k:v for k,v in load_history().items() if k in symbols}
+    event('INFO', f'CACHED CONTRACTS={len(HISTORY)} TOTAL={len(symbols)}')
     PRICES = {}
     if HISTORY:
         try:
@@ -392,6 +428,7 @@ def main():
                 PRICES = {r['symbol']:r for r in prices}
         except (RuntimeError, ValueError, KeyError, TypeError):
             count('bulk_fetch_failed')
+            event('WARNING', 'BULK PRICE FETCH FAILED; REST fallback')
     state = load_state() if mode == 'live' else {}
     stats = dict(valid=0, failed=0, short_history=0, signals=0, sent=0, duplicate=0, expired=0, edit_failed=0, delivery_failed=0, missing_volume=0, zone_entries=0, zone_exits=0)
     start = time.monotonic()
@@ -399,68 +436,84 @@ def main():
     # The scan-result thread owns zone state; Telegram worker owns delivery.
     # Market result processing never waits for Telegram.
     deliveries = []
-    with cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix='telegram') as sender, \
-            cf.ThreadPoolExecutor(max_workers=8, thread_name_prefix='bingx') as pool:
-        EDIT_SUBMIT = sender.submit
-        # Cached symbols are processed first to avoid waiting behind cold REST work.
-        ordered = sorted(symbols, key=lambda s: s not in PRICES or s not in HISTORY)
-        futures = {pool.submit(scan_one, s, symbols[s]): s for s in ordered}
-        for f in cf.as_completed(futures):
-            s = futures[f]
-            try:
-                candle, price, value, count, detected, detected_mono = f.result()
-            except (RuntimeError, ValueError, KeyError, TypeError) as e:
-                stats['failed'] += 1
-                print(f'FAILED {s}: {type(e).__name__}: {e}', flush=True)
-                continue
-            stats['valid'] += 1
-            stats['short_history'] += int(count < 100)
-            direction = signal(value)
-            raw = volumes.get(s)
-            try:
-                volume = float(raw)
-                if not math.isfinite(volume) or volume < 0:
-                    raise ValueError()
-                volume = f'{volume:,.2f} USDT'
-            except (TypeError, ValueError):
-                volume = 'N/A'
-                stats['missing_volume'] += 1
-            if mode == 'live':
-                key = zone_key(token, chat, s)
-                previous = state.get(key)
-                entered = observe_zone(state, key, direction)
-                if previous is not None and previous != direction:
-                    stats['zone_exits'] += 1
-            else:
-                entered = False
-            if not direction:
-                continue
-            stats['signals'] += 1
-            if mode == 'live':
-                if not entered:
-                    stats['duplicate'] += 1
+    monitor = ScanMonitor(len(symbols), mode)
+    monitor.start()
+    try:
+        with cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix='telegram') as sender, \
+                cf.ThreadPoolExecutor(max_workers=8, thread_name_prefix='bingx') as pool:
+            EDIT_SUBMIT = sender.submit
+            # Cached symbols are processed first to avoid waiting behind cold REST work.
+            ordered = sorted(symbols, key=lambda s: s not in PRICES or s not in HISTORY)
+            futures = {pool.submit(scan_one, s, symbols[s]): s for s in ordered}
+            for f in cf.as_completed(futures):
+                s = futures[f]
+                try:
+                    candle, price, value, count, detected, detected_mono = f.result()
+                except (RuntimeError, ValueError, KeyError, TypeError) as e:
+                    stats['failed'] += 1
+                    monitor.result(s, failed=True)
+                    event('WARNING', f'FAILED {s}: {type(e).__name__}: {e}' if mode == 'audit' else f'SCAN FAILED: {type(e).__name__}')
+                    if (stats['valid'] + stats['failed']) % 25 == 0:
+                        market_progress()
                     continue
-                stats['zone_entries'] += 1
-                deliveries.append(sender.submit(
-                    deliver, token, chat, state, s, direction, price, value,
-                    volume, candle, detected, detected_mono))
-        # Only wait for delivery after all market results have been processed.
-        scan_duration = time.monotonic() - start
-        print(f'MARKET SCAN COMPLETE: {scan_duration:.2f}s', flush=True)
-        for delivery in cf.as_completed(deliveries):
-            try:
-                status = delivery.result()
-                stats[status] += 1
-            except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
-                stats['delivery_failed'] += 1
-                print(f'DELIVERY FAILED: {type(exc).__name__}', flush=True)
-        for job in EDIT_JOBS:
-            if job.result() == 'edit_failed':
-                stats['edit_failed'] += 1
-    EDIT_SUBMIT = None
+                stats['valid'] += 1
+                stats['short_history'] += int(count < 100)
+                direction = signal(value)
+                monitor.result(s, rsi=value)
+                if (stats['valid'] + stats['failed']) % 25 == 0:
+                    market_progress()
+                raw = volumes.get(s)
+                try:
+                    volume = float(raw)
+                    if not math.isfinite(volume) or volume < 0:
+                        raise ValueError()
+                    volume = f'{volume:,.2f} USDT'
+                except (TypeError, ValueError):
+                    volume = 'N/A'
+                    stats['missing_volume'] += 1
+                if mode == 'live':
+                    key = zone_key(token, chat, s)
+                    previous = state.get(key)
+                    entered = observe_zone(state, key, direction)
+                    if previous is not None and previous != direction:
+                        stats['zone_exits'] += 1
+                else:
+                    entered = False
+                if not direction:
+                    continue
+                stats['signals'] += 1
+                if mode == 'live':
+                    if not entered:
+                        stats['duplicate'] += 1
+                        continue
+                    stats['zone_entries'] += 1
+                    deliveries.append(sender.submit(
+                        deliver, token, chat, state, s, direction, price, value,
+                        volume, candle, detected, detected_mono))
+                    deliveries[-1].add_done_callback(lambda f: track_delivery(monitor, f))
+            # Only wait for delivery after all market results have been processed.
+            scan_duration = time.monotonic() - start
+            print(f'MARKET SCAN COMPLETE: {scan_duration:.2f}s', flush=True)
+            monitor.scan_complete()
+            market_progress()
+            for delivery in cf.as_completed(deliveries):
+                try:
+                    status = delivery.result()
+                    stats[status] += 1
+                except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+                    stats['delivery_failed'] += 1
+                    print(f'DELIVERY FAILED: {type(exc).__name__}', flush=True)
+            for job in EDIT_JOBS:
+                edit_status = job.result()
+                monitor.delivery_result(edit_status)
+                if edit_status == 'edit_failed':
+                    stats['edit_failed'] += 1
+    finally:
+        monitor.close()
+        EDIT_SUBMIT = None
     if HISTORY:
         save_history()
-    report = {'timestamp':time.time(), 'started_at':time.time()-(time.monotonic()-run_start), 'contracts':len(symbols), 'stats':stats, 'metrics':summarize_metrics(), 'scan_seconds':round(scan_duration,3), 'total_seconds':round(time.monotonic()-run_start,3)}
+    report = {'timestamp':time.time(), 'started_at':time.time()-(time.monotonic()-run_start), 'contracts':len(symbols), 'stats':stats, 'metrics':summarize_metrics(), 'monitor':monitor.snapshot(), 'scan_seconds':round(scan_duration,3), 'total_seconds':round(time.monotonic()-run_start,3)}
     Path('report.json').write_text(json.dumps(report, indent=2))
     print(json.dumps(report['metrics'], indent=2))
     print(json.dumps(stats, indent=2))
@@ -473,6 +526,6 @@ if __name__ == '__main__':
         raise SystemExit(main())
     except (RuntimeError, ValueError, OSError, KeyError, TypeError) as exc:
         print(f'FATAL: {type(exc).__name__} — check configuration and API availability')
-        if isinstance(exc, RuntimeError):
+        if isinstance(exc, RuntimeError) and os.getenv('MODE', 'audit') == 'audit':
             print(str(exc))
         raise SystemExit(1) from None
