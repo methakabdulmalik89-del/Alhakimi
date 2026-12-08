@@ -1,4 +1,4 @@
-"""V1.5.1 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.3 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import gzip
 import json
 import math
@@ -25,7 +25,7 @@ def decode(raw):
 
 
 def candle_event(raw, current):
-    """Keep the V1.3 interface and strict documented candle validation."""
+    """Normalize both the documented nested and observed flat candle formats."""
     obj = json.loads(decode(raw))
     if not isinstance(obj, dict):
         raise ValueError('expected JSON object')
@@ -35,12 +35,29 @@ def candle_event(raw, current):
     data = obj.get('data')
     if not isinstance(channel, str) or not channel.endswith('@kline_1h'):
         return None
-    if not isinstance(data, dict) or 'K' not in data:
-        return None  # caller records unexpected payload shape
-    symbol = data['s']
-    k = data['K']
-    t, price = int(k['t']), str(k['c'])
-    if (channel != symbol+'@kline_1h' or t != s.hour(current)
+    if isinstance(data, dict) and isinstance(data.get('K'), dict):
+        # Retain compatibility with the previously documented representation.
+        symbol = data['s']
+        if obj.get('s', symbol) != symbol:
+            raise ValueError('conflicting candle symbols')
+        k = data['K']
+        stamp = k['t']
+    elif isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        # Real BTC/ETH frames captured in GitHub Actions run #7.
+        symbol = obj['s']
+        k = data[0]
+        if k.get('s', symbol) != symbol:
+            raise ValueError('conflicting candle symbols')
+        stamp = k['T']
+    else:
+        # Fail closed on empty or ambiguous batches rather than choosing a row.
+        return None
+    if isinstance(stamp, bool) or not (isinstance(stamp, int) or
+            (isinstance(stamp, str) and stamp.isascii() and stamp.isdigit())):
+        raise ValueError('invalid candle timestamp type')
+    t, price = int(stamp), str(k['c'])
+    if (not isinstance(symbol, str) or not symbol or
+            channel != symbol+'@kline_1h' or t != s.hour(current)
             or not math.isfinite(float(price)) or float(price) <= 0):
         raise ValueError('invalid current candle')
     return symbol, {'time': t, 'close': price}
