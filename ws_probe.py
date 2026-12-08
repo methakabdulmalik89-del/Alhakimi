@@ -1,4 +1,4 @@
-"""V1.5.6.6 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.6.7 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import argparse
 import gzip
 import json
@@ -14,6 +14,10 @@ SYMBOLS_10 = SYMBOLS + ('SOL-USDT', 'XRP-USDT', 'BNB-USDT', 'DOGE-USDT',
                         'ADA-USDT', 'LINK-USDT', 'AVAX-USDT', 'DOT-USDT')
 TRADE = 'BTC-USDT@trade'  # independent transport control, never used for RSI
 ROLLOVER_GRACE_MS = 5000  # experimental receive-time allowance, not an exchange SLA
+ROLLOVER_PRE_SECONDS = 120
+ROLLOVER_POST_MIN_SECONDS = 180
+ROLLOVER_POST_MAX_SECONDS = 300
+FRESHNESS_SECONDS = 30
 
 
 
@@ -191,16 +195,85 @@ def handle_frame(ws, raw, report, requested, latest, current):
         sample(report, 'invalid', f'{type(exc).__name__}: {exc}; {text}')
 
 
+def rollover_missing(report, symbols, first, last, latest, now):
+    """Actual WS observations only; REST must not satisfy this gate."""
+    by_hour = report.get('candle_frames_by_hour', {})
+    before = by_hour.get(str(first), {})
+    after = by_hour.get(str(last), {})
+    return {
+        'previous_hour_missing': [x for x in symbols if before.get(x, 0) < 2],
+        'current_hour_missing': [x for x in symbols if after.get(x, 0) < 2],
+        'current_hour_stale': [x for x in symbols if x not in latest or
+            latest[x][0]['time'] != last or
+            not 0 <= now - latest[x][1] <= FRESHNESS_SECONDS * 1000],
+    }
+
+
+class CollectionWindow:
+    """Bounded extension on the original connection, using a monotonic clock."""
+    def __init__(self, seconds, report, start_wall, start_mono):
+        self.report = report
+        self.symbols = tuple(report['candle_frames'])
+        self.fifty = report.get('pilot') == '50-symbol'
+        self.first = s.hour(start_wall)
+        self.boundary = self.first + s.HOUR
+        self.boundary_mono = start_mono + (self.boundary - start_wall) / 1000
+        self.deadline = start_mono + seconds
+        self.extended = False
+        self.min_end = self.boundary_mono + ROLLOVER_POST_MIN_SECONDS
+        self.max_end = self.boundary_mono + ROLLOVER_POST_MAX_SECONDS
+
+    def remaining(self, now_wall, now_mono, latest):
+        if not self.fifty:
+            return max(0, self.deadline - now_mono)
+        if s.hour(now_wall) > self.boundary:
+            # A session spanning more than one boundary cannot be certified.
+            return 0
+        if not self.extended and s.hour(now_wall) == self.boundary:
+            self.extended = True
+            self.report['rollover_window_extended'] = True
+            log('ROLLOVER WINDOW EXTENDED: min=180s max=300s after boundary')
+        if not self.extended:
+            return max(0, self.deadline - now_mono)
+        missing = rollover_missing(self.report, self.symbols, self.first,
+                                   self.boundary, latest, now_wall)
+        self.report['rollover_missing'] = missing
+        # Never end before the minimum post-boundary duration, even if all
+        # symbols stream immediately. Never wait indefinitely for a quiet symbol.
+        if now_mono >= self.max_end:
+            self.report['rollover_stop_reason'] = 'post_window_cap'
+            return 0
+        if (now_mono >= self.min_end and
+                now_wall >= self.boundary + ROLLOVER_POST_MIN_SECONDS * 1000 and
+                not any(missing.values())):
+            self.report['rollover_stop_reason'] = 'coverage_complete'
+            return 0
+        return max(0, self.max_end - now_mono)
+
+
 def collect(seconds, report):
     import websocket
     latest = {}
-    deadline = time.monotonic()+seconds
-    next_progress = time.monotonic()+10
+    start_wall = report.get('collection_start_ms')
+    if start_wall is None:
+        start_wall = s.now_ms()
+    start_mono = time.monotonic()
+    window = CollectionWindow(seconds, report, start_wall, start_mono)
+    def remaining():
+        if 'collection_end_ms' in report:
+            return 0
+        wall, mono = s.now_ms(), time.monotonic()
+        left = window.remaining(wall, mono, latest)
+        if not left:
+            report['collection_end_ms'] = wall
+            report['collection_seconds'] = mono - start_mono
+        return left
+    next_progress = start_mono+10
     topics = [symbol+'@kline_1h' for symbol in report['candle_frames']]+[TRADE]
-    while time.monotonic() < deadline:
+    while (left := remaining()) > 0:
         ws = None
         try:
-            ws = websocket.create_connection(URL, timeout=min(10, max(.1, deadline-time.monotonic())))
+            ws = websocket.create_connection(URL, timeout=min(10, max(.1, left)))
             report['connections'] += 1
             log('CONNECTED '+URL)
             requested = {}
@@ -212,8 +285,8 @@ def collect(seconds, report):
                 log('SUBMITTED '+topic+' id='+req_id)
                 if len(topics) == 51:
                     time.sleep(0.05)  # experimental pacing, not a documented limit
-            while time.monotonic() < deadline:
-                ws.settimeout(min(5,max(.1,deadline-time.monotonic())))
+            while (left := remaining()) > 0:
+                ws.settimeout(min(5,max(.1,left)))
                 try:
                     raw = ws.recv()
                 except websocket.WebSocketTimeoutException:
@@ -232,7 +305,7 @@ def collect(seconds, report):
             key = 'connection_errors' if ws is None else 'disconnects'
             report[key] += 1
             sample(report, key, f'{type(exc).__name__}: {exc}')
-            time.sleep(min(2,max(0,deadline-time.monotonic())))
+            time.sleep(min(2,remaining()))
         finally:
             if ws is not None:
                 try:
@@ -331,7 +404,21 @@ def hour_transition_checks(report, symbols):
         by_hour.get(str(last), {}).get(x, 0) >= 2 and
         current_hours.get(x) == last for x in symbols
     ) if report['rollover_observed'] else 0
+    missing = {
+        'previous_hour_missing': [x for x in symbols if by_hour.get(str(first), {}).get(x, 0) < 2],
+        'current_hour_missing': [x for x in symbols if by_hour.get(str(last), {}).get(x, 0) < 2],
+        'current_hour_stale': [x for x in symbols if current_hours.get(x) != last or
+            not 0 <= report.get('last_update_age_seconds', {}).get(x, float('inf')) <= FRESHNESS_SECONDS],
+    }
+    if report['rollover_observed']:
+        report['rollover_missing'] = missing
+        report['rollover_pre_seconds'] = (last-start)/1000
+        report['rollover_post_seconds'] = (end-last)/1000
     return {'hour_span_ok': bool(consistent),
+            'rollover_pre_window_ok': bool(span_ok and (first == last or
+                last-start >= ROLLOVER_PRE_SECONDS * 1000)),
+            'rollover_post_window_ok': bool(span_ok and (first == last or
+                end-last >= ROLLOVER_POST_MIN_SECONDS * 1000)),
             'per_hour_streaming': bool(hour_streaming),
             'all_symbols_current_hour': bool(current_coverage),
             'all_rsi_current_hour': bool(reference_coverage)}
@@ -345,7 +432,7 @@ def scale_gate(report):
     checks = {
         'all_acknowledged': all(report['acknowledgements'].get(t) is True for t in topics),
         'all_symbols_streaming': all(report['candle_frames'].get(x, 0) >= 2 for x in symbols),
-        'all_symbols_fresh': all(0 <= report['last_update_age_seconds'].get(x, float('inf')) <= 30 for x in symbols),
+        'all_symbols_fresh': all(0 <= report['last_update_age_seconds'].get(x, float('inf')) <= FRESHNESS_SECONDS for x in symbols),
         'all_rsi_validated': all(report['valid_updates'].get(x) == 1 and
             isinstance(report['rsi6'].get(x), (int, float)) and
             0 <= report['rsi6'][x] <= 100 for x in symbols),
@@ -381,14 +468,15 @@ def run(seconds=60, symbols=SYMBOLS):
     try:
         log(f'DIAGNOSTIC START; symbols={len(symbols)}; WebSocket first, REST validation second')
         start_wall, start_mono = s.now_ms(), time.monotonic()
+        if multi:
+            report['collection_start_ms'] = start_wall
         latest = collect(seconds, report)
         if multi:
-            end_wall = s.now_ms()
-            report['collection_start_ms'] = start_wall
+            end_wall = report.get('collection_end_ms', s.now_ms())
             report['collection_end_ms'] = end_wall
             log(f'COLLECTION END start_ms={start_wall} end_ms={end_wall} '
                 f'late_previous={report["late_previous_updates"]}')
-            report['collection_seconds'] = time.monotonic()-start_mono
+            report['collection_seconds'] = report.get('collection_seconds') or time.monotonic()-start_mono
             report['same_hour'] = s.hour(start_wall) == s.hour(end_wall)
             report['last_update_age_seconds'] = {
                 symbol: (end_wall-observed)/1000 for symbol, (_, observed) in latest.items()}
