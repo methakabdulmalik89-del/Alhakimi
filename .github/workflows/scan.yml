@@ -208,7 +208,7 @@ jobs:
     name: Full market hybrid REST WebSocket rollover audit (read only)
     if: github.ref == 'refs/heads/main' && inputs.mode == 'hybrid_probe_all'
     runs-on: ubuntu-latest
-    timeout-minutes: 210
+    timeout-minutes: 240
 
     permissions:
       contents: read
@@ -236,9 +236,77 @@ jobs:
           python -m unittest -v
           rm -f hybrid_market_report.json
 
+      # Separate public-market history cache; never use production state or secrets.
+      - name: Restore hybrid history checkpoint
+        id: history_restore
+        uses: actions/cache/restore@v5
+        with:
+          path: hybrid_market_history.sqlite3
+          key: hybrid-market-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: hybrid-market-history-v1-
+
       - name: Full market hybrid rollover and signal audit (read only)
-        timeout-minutes: 200
-        run: python -u hybrid_market_probe.py --report hybrid_market_report.json
+        id: hybrid_audit
+        timeout-minutes: 220
+        run: |
+          python -u hybrid_market_probe.py --report hybrid_market_report.json --history-db hybrid_market_history.sqlite3
+
+      # Save only a closed, nonempty and validated SQLite checkpoint, including
+      # partial history after an ordinary audit failure. Never cache sidecars.
+      - name: Validate hybrid history checkpoint
+        id: history_check
+        if: ${{ always() && !cancelled() && (steps.hybrid_audit.outcome == 'success' || steps.hybrid_audit.outcome == 'failure') }}
+        run: |
+          python - <<'PYTHON'
+          import os
+          import sqlite3
+          import time
+          from contextlib import closing
+          from pathlib import Path
+          import candle_history as h
+
+          p = Path('hybrid_market_history.sqlite3')
+          safe = False
+          try:
+              if not p.is_file() or p.is_symlink():
+                  raise ValueError('checkpoint missing or not a regular file')
+              if any(Path(str(p) + suffix).exists()
+                     for suffix in ('-journal', '-wal', '-shm')):
+                  raise ValueError('SQLite sidecar exists; refusing cache save')
+              with closing(sqlite3.connect(p.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                  if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                      raise ValueError('SQLite integrity check failed')
+                  if db.execute('PRAGMA user_version').fetchone()[0] != h.SCHEMA_VERSION:
+                      raise ValueError('unsupported checkpoint schema')
+                  tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+                  if tables != {'history'}:
+                      raise ValueError('unexpected checkpoint tables')
+                  if [r[1] for r in db.execute('PRAGMA table_info(history)')] != ['symbol', 'payload', 'digest']:
+                      raise ValueError('unexpected checkpoint columns')
+                  now = int(time.time() * 1000)
+                  count = 0
+                  for symbol, payload, digest in db.execute('SELECT symbol,payload,digest FROM history'):
+                      h._symbol(symbol)
+                      row = h.HistoryStore._decode(symbol, (payload, digest))
+                      if row['observed_ms'] > now:
+                          raise ValueError('checkpoint contains future history')
+                      count += 1
+                  if not count:
+                      raise ValueError('empty checkpoint')
+              safe = True
+              print(f'HYBRID CHECKPOINT validated_symbols={count}', flush=True)
+          except Exception as exc:
+              print(f'::warning::Hybrid history not cached: {type(exc).__name__}: {exc}', flush=True)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f"safe={str(safe).lower()}\n")
+          PYTHON
+
+      - name: Save validated hybrid history checkpoint
+        if: ${{ always() && !cancelled() && steps.history_check.outputs.safe == 'true' }}
+        uses: actions/cache/save@v5
+        with:
+          path: hybrid_market_history.sqlite3
+          key: hybrid-market-history-v1-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload full market hybrid diagnostic report
         if: always()
