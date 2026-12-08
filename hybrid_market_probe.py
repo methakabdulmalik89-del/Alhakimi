@@ -1,12 +1,13 @@
-"""V1.6.6.2: read-only simultaneous full-market hybrid rollover audit.
+"""V1.6.6.6.1: read-only simultaneous full-market hybrid rollover audit.
 
-Qualifies and seeds a temporary SQLite store, then keeps all eligible groups
+Qualifies and seeds a diagnostic SQLite store (optionally resumable), then keeps all eligible groups
 connected across an hour change. REST recovery is independent of WS readers.
 No Telegram, orders, production cache or production zone state. Actual signal
 entries are reported separately from technical coverage; no synthetic prices.
 """
 import argparse
 from collections import Counter
+from contextlib import ExitStack
 import json
 import tempfile
 import threading
@@ -23,11 +24,11 @@ import scanner as s
 import ws_probe as w
 import ws_universe as u
 
-VERSION = 'V1.6.6.2'
+VERSION = 'V1.6.6.6.1'
 REPORT = Path('hybrid_market_report.json')
-QUALIFY_SECONDS = 2400
+QUALIFY_SECONDS = 3600
 COLLECT_SECONDS = 8400
-POST_SECONDS = 2400
+POST_SECONDS = 3000
 MIN_PRE_MS = 120_000
 MIN_POST_MS = 180_000
 MAX_SIGNALS = 256
@@ -39,80 +40,146 @@ def log(message):
 
 def qualify(store, report, *, clock=recovery.now_ms, fetch=recovery.bingx_fetch,
             discover=u.discover_active, sleep=time.sleep):
-    """Seed only exact, confirmed windows. Never classify API errors as short."""
+    """Reuse only validated closed history; never resume exclusion decisions.
+
+    The SQLite store commits each successful symbol independently. A subsequent
+    run takes a new universe snapshot, revalidates every cached entry and fills
+    gaps via the existing recovery component. Short history always requires two
+    fresh successful REST observations in this run. Failed/corrupt entries remain
+    unresolved. The deadline is cooperative: an in-flight REST call may finish
+    after it, but no new logical call is admitted then and no pass is reported.
+    """
     start = time.monotonic()
-    active = tuple(sorted(discover()))
-    if not active or len(set(active)) != len(active):
-        raise ValueError('invalid active universe')
-    report.update(active=list(active), eligible=[], short_history=[],
-                  unresolved=[], unchecked=list(active), results={}, passed=False)
-    pending = list(active)
-    for round_number in range(3):
-        if round_number and pending:
-            sleep(15)
-        deferred = []
-        for symbol in pending:
-            if time.monotonic() - start >= QUALIFY_SECONDS:
-                raise TimeoutError('qualification budget exceeded')
-            attempts = report['results'].setdefault(symbol, [])
-            if symbol in report['unchecked']:
-                report['unchecked'].remove(symbol)
-            status = 'unresolved'
-            try:
-                now = h._timestamp(clock())
-                guard = h.CLOSE_GUARD_MS - (now - h.hour(now))
-                if guard > 0:
-                    sleep(guard / 1000 + .05)
-                started = h._timestamp(clock())
-                raw = fetch(symbol, h.WINDOW_COUNT)
-                observed = h._timestamp(clock())
-                if (observed < started or h.hour(started) != h.hour(observed)
-                        or started - h.hour(started) < h.CLOSE_GUARD_MS):
-                    raise h.HistoryError('unsafe qualification request time')
-                result = u.inspect_history(raw, observed)
-                status = result['status']
-                if status == 'eligible':
-                    # Stricter than the legacy inventory validator: exact rows,
-                    # no duplicate timestamps and only closed rows persisted.
-                    store.save_rest(symbol, raw, started, observed)
-                elif status == 'short_history':
-                    count = result['history_count']
-                    if not 0 < count < h.WINDOW_COUNT:
-                        raise ValueError('invalid short history count')
-                    h._window(raw, count, h.hour(observed))
-                else:
-                    raise ValueError('unexpected qualification status')
-                attempts.append(dict(result, observed_ms=observed))
-            except Exception as exc:
+    report.update(active=[], eligible=[], short_history=[], unresolved=[],
+                  unchecked=[], results={}, passed=False, budget_seconds=QUALIFY_SECONDS,
+                  budget_exhausted=False, logical_rest_requests=0,
+                  requested_candles=0, request_limits={}, recovery_modes={})
+
+    def budget():
+        if time.monotonic() - start >= QUALIFY_SECONDS:
+            report['budget_exhausted'] = True
+            raise TimeoutError('qualification budget exceeded')
+
+    def request(symbol, limit):
+        budget()
+        report['logical_rest_requests'] += 1
+        report['requested_candles'] += limit
+        key = str(limit)
+        report['request_limits'][key] = report['request_limits'].get(key, 0) + 1
+        return fetch(symbol, limit)
+
+    def accounting():
+        for key in ('eligible', 'short_history', 'unchecked'):
+            report[key].sort()
+        report['unresolved'] = sorted(set(report['active']) - set(report['eligible'])
+                                      - set(report['short_history']) - set(report['unchecked']))
+        for key in ('active', 'eligible', 'short_history', 'unresolved', 'unchecked'):
+            report[key + '_count'] = len(report[key])
+        report['checked_count'] = len(report['active']) - len(report['unchecked'])
+
+    try:
+        budget()
+        active = tuple(sorted(discover()))
+        if not active or len(set(active)) != len(active):
+            raise ValueError('invalid active universe')
+        for symbol in active:
+            h._symbol(symbol)
+        report.update(active=list(active), unchecked=list(active))
+        budget()
+        pending = list(active)
+        for round_number in range(3):
+            if round_number and pending:
+                budget()
+                sleep(15)
+                budget()
+            deferred = []
+            for symbol in pending:
+                budget()
+                attempts = report['results'].setdefault(symbol, [])
+                if symbol in report['unchecked']:
+                    report['unchecked'].remove(symbol)
                 status = 'unresolved'
-                attempts.append({'status': status, 'error': f'{type(exc).__name__}: {exc}'[:300]})
-            if status == 'eligible':
-                report['eligible'].append(symbol)
-            elif (status == 'short_history' and len(attempts) >= 2
-                  and attempts[-2]['status'] == 'short_history'):
-                report['short_history'].append(symbol)
-            else:
-                deferred.append(symbol)
-            report['unresolved'] = sorted(set(active) - set(report['eligible'])
-                                          - set(report['short_history']) - set(report['unchecked']))
-            if len(report['results']) % 25 == 0 and round_number == 0:
-                log(f'QUALIFY checked={len(report["results"])}/{len(active)}')
-        pending = deferred
-        report['unresolved'] = list(pending)
-        if not pending:
-            break
-    for key in ('eligible', 'short_history', 'unresolved'):
-        report[key].sort()
-    report['active_at_end'] = list(sorted(discover()))
-    accounted = report['eligible'] + report['short_history'] + report['unresolved']
-    report['passed'] = (bool(report['eligible']) and not report['unresolved']
-                        and not report['unchecked'] and len(accounted) == len(set(accounted))
-                        and set(accounted) == set(active)
-                        and report['active_at_end'] == list(active))
-    log(f'QUALIFY FINAL active={len(active)} eligible={len(report["eligible"])} '
-        f'short={len(report["short_history"])} unresolved={len(report["unresolved"])} '
-        f'passed={report["passed"]}')
-    return tuple(report['eligible'])
+                mode = None
+                try:
+                    now = h._timestamp(clock())
+                    prior = store.load(symbol, now)
+                    guard = h.CLOSE_GUARD_MS - (now - h.hour(now))
+                    if guard > 0 and (prior is None or not prior['ready']):
+                        budget()
+                        sleep(guard / 1000 + .05)
+                    budget()
+                    if prior is not None:
+                        recovered = recovery.recover_history(store, symbol, fetch=request, clock=clock)
+                        observed = h._timestamp(clock())
+                        if (h.hour(observed) != recovered.anchor or observed < recovered.observed_ms
+                                or recovered.symbol != symbol):
+                            raise h.HistoryError('unsafe qualification recovery time')
+                        h._window(recovered.rows, h.CLOSED_COUNT, recovered.anchor - h.HOUR)
+                        status = 'eligible'
+                        mode = recovered.mode
+                        result = {'status': status, 'history_count': h.WINDOW_COUNT,
+                                  'confirmed_closed_count': h.CLOSED_COUNT,
+                                  'reference_hour': recovered.anchor,
+                                  'mode': mode, 'request_limits': list(recovered.request_limits)}
+                    else:
+                        started = h._timestamp(clock())
+                        raw = request(symbol, h.WINDOW_COUNT)
+                        observed = h._timestamp(clock())
+                        if (observed < started or h.hour(started) != h.hour(observed)
+                                or started - h.hour(started) < h.CLOSE_GUARD_MS):
+                            raise h.HistoryError('unsafe qualification request time')
+                        result = u.inspect_history(raw, observed)
+                        status = result['status']
+                        if status == 'eligible':
+                            store.save_rest(symbol, raw, started, observed)
+                            mode = 'cold'
+                        elif status == 'short_history':
+                            count = result['history_count']
+                            if not 0 < count < h.WINDOW_COUNT:
+                                raise ValueError('invalid short history count')
+                            h._window(raw, count, h.hour(observed))
+                        else:
+                            raise ValueError('unexpected qualification status')
+                    attempts.append(dict(result, observed_ms=observed))
+                except Exception as exc:
+                    status = 'unresolved'
+                    attempts.append({'status': status, 'error': f'{type(exc).__name__}: {exc}'[:300]})
+                if status == 'eligible':
+                    report['eligible'].append(symbol)
+                    report['recovery_modes'][mode] = report['recovery_modes'].get(mode, 0) + 1
+                elif (status == 'short_history' and len(attempts) >= 2
+                      and attempts[-2]['status'] == 'short_history'):
+                    report['short_history'].append(symbol)
+                else:
+                    deferred.append(symbol)
+                accounting()
+                if len(report['results']) % 25 == 0 and round_number == 0:
+                    log(f'QUALIFY checked={report["checked_count"]}/{len(active)} '
+                        f'eligible={report["eligible_count"]} '
+                        f'logical_rest={report["logical_rest_requests"]}')
+                budget()
+            pending = deferred
+            if not pending:
+                break
+        budget()
+        report['active_at_end'] = list(sorted(discover()))
+        budget()
+        accounted = report['eligible'] + report['short_history'] + report['unresolved']
+        report['passed'] = (bool(report['eligible']) and not report['unresolved']
+                            and not report['unchecked'] and len(accounted) == len(set(accounted))
+                            and set(accounted) == set(active)
+                            and report['active_at_end'] == list(active))
+        return tuple(report['eligible'])
+    except Exception as exc:
+        report['error'] = f'{type(exc).__name__}: {exc}'[:500]
+        raise
+    finally:
+        accounting()
+        report['duration_seconds'] = round(time.monotonic() - start, 3)
+        log(f'QUALIFY FINAL active={report["active_count"]} eligible={report["eligible_count"]} '
+            f'short={report["short_history_count"]} unresolved={report["unresolved_count"]} '
+            f'unchecked={report["unchecked_count"]} cache={report["recovery_modes"].get("cache",0)} '
+            f'logical_rest={report["logical_rest_requests"]} passed={report["passed"]}')
 
 
 class RecoveryAudit:
@@ -370,14 +437,28 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
     return report['passed']
 
 
-def run(report_path=REPORT):
+def run(report_path=REPORT, *, history_db=None):
+    if history_db is not None and Path(report_path).resolve() == Path(history_db).resolve():
+        raise ValueError('report must not overwrite diagnostic history')
     report = {'version': VERSION, 'passed': False, 'production_alerts': False,
               'qualification': {}, 'collection': {}, 'stage': 'qualification'}
     started = time.monotonic()
     before = probe.transport_counts()
     try:
-        with tempfile.TemporaryDirectory(prefix='alhakimi-market-') as folder:
-            store = h.HistoryStore(Path(folder)/'hybrid_history.sqlite3')
+        with ExitStack() as stack:
+            if history_db is None:
+                folder = stack.enter_context(tempfile.TemporaryDirectory(prefix='alhakimi-market-'))
+                db_path = Path(folder) / 'hybrid_market_history.sqlite3'
+            else:
+                db_path = Path(history_db)
+                if db_path.name != 'hybrid_market_history.sqlite3' or db_path.is_symlink():
+                    raise ValueError('use a separate diagnostic hybrid_market_history.sqlite3 file')
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+            if Path(report_path).resolve() == db_path.resolve():
+                raise ValueError('report must not overwrite diagnostic history')
+            report['history_checkpoint'] = {'persistent': history_db is not None,
+                                            'existed_at_start': db_path.exists()}
+            store = h.HistoryStore(db_path)
             eligible = qualify(store, report['qualification'])
             if not report['qualification']['passed']:
                 raise RuntimeError('incomplete universe qualification')
@@ -408,8 +489,10 @@ def run(report_path=REPORT):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--report', type=Path, default=REPORT)
+    parser.add_argument('--history-db', type=Path, default=None,
+                        help='Optional trusted, audit-only hybrid_market_history.sqlite3 checkpoint')
     args = parser.parse_args()
-    return 0 if run(args.report) else 1
+    return 0 if run(args.report, history_db=args.history_db) else 1
 
 
 if __name__ == '__main__':
