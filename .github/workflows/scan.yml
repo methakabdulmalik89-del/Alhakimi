@@ -15,6 +15,7 @@ on:
           - ws_probe_50
           - ws_probe_100
           - ws_probe_all
+          - hybrid_probe_10
         default: audit
         required: true
 
@@ -27,7 +28,7 @@ concurrency:
 
 jobs:
   scan:
-    if: github.ref == 'refs/heads/main' && inputs.mode != 'ws_probe_all'
+    if: github.ref == 'refs/heads/main' && inputs.mode != 'ws_probe_all' && inputs.mode != 'hybrid_probe_10'
     runs-on: ubuntu-latest
     timeout-minutes: 55
 
@@ -157,4 +158,48 @@ jobs:
         with:
           name: alhakimi-full-market-report-${{ github.run_id }}
           path: ws_report.json
+          if-no-files-found: warn
+
+  scan_hybrid:
+    name: Hybrid REST WebSocket 10-symbol audit (read only)
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'hybrid_probe_10'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    permissions:
+      contents: read
+
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Unit tests
+        run: |
+          python -m compileall -q .
+          python -m unittest -v
+          rm -f hybrid_report.json
+
+      - name: Hybrid 10-symbol cold and warm probe (read only)
+        timeout-minutes: 10
+        run: python -u hybrid_probe.py --report hybrid_report.json
+
+      - name: Upload hybrid diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: alhakimi-hybrid-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hybrid_report.json
           if-no-files-found: warn
