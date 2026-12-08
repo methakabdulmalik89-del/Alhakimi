@@ -350,5 +350,72 @@ class FiftySymbolTests(unittest.TestCase):
         self.assertFalse(data['passed'])
         self.assertFalse(data['production_alerts'])
 
+class HourBoundaryRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.anchor = 300*s.HOUR
+        self.observed = self.anchor + s.HOUR - 100
+        self.closed = [{'time': self.anchor-i*s.HOUR, 'close': str(100+i%9)}
+                       for i in range(199,0,-1)]
+        self.row = {'time': self.anchor, 'close': '105'}
+        self.report = w.fresh_report(180, ('BTC-USDT',))
+        self.report['pilot'] = '50-symbol'
+        self.latest = {'BTC-USDT': (self.row,self.observed)}
+        quiet = patch.object(w, 'log'); quiet.start(); self.addCleanup(quiet.stop)
+
+    def test_anchored_request_after_rollover(self):
+        with patch.object(s,'bingx',return_value=self.closed) as api, patch.object(s,'now_ms',return_value=self.anchor+s.HOUR+100):
+            w.validate_rest(self.latest,self.report)
+        api.assert_called_once_with('/openApi/swap/v3/quote/klines',symbol='BTC-USDT',interval='1h',limit=200,endTime=self.anchor-1)
+        self.assertEqual(self.report['rest']['BTC-USDT']['history_count'],200)
+        self.assertEqual(self.report['valid_updates']['BTC-USDT'],1)
+        self.assertAlmostEqual(self.report['rsi6']['BTC-USDT'],s.validate_candles(self.closed+[self.row],0,self.observed)[2])
+
+    def test_recover_moving_window_after_rollover(self):
+        newer = [dict(self.row,close='999'),{'time':self.anchor+s.HOUR,'close':'999'}]
+        with patch.object(s,'bingx',side_effect=[self.closed[1:]+newer,self.closed+newer]) as api, patch.object(s,'now_ms',return_value=self.anchor+s.HOUR+100):
+            w.validate_rest(self.latest,self.report)
+        self.assertEqual(api.call_count,2)
+        self.assertEqual(api.call_args.kwargs['limit'],202)
+        self.assertTrue(self.report['rest']['BTC-USDT']['history_recovery'])
+        self.assertEqual(self.report['rest']['BTC-USDT']['history_count'],200)
+        self.assertAlmostEqual(self.report['rsi6']['BTC-USDT'],s.validate_candles(self.closed+[self.row],0,self.observed)[2])
+
+    def test_true_short_history_fails(self):
+        with patch.object(s,'bingx',return_value=self.closed[1:]) as api:
+            w.validate_rest(self.latest,self.report)
+        self.assertEqual(api.call_count,2)
+        self.assertIn('got 199',self.report['rest']['BTC-USDT']['error'])
+        self.assertEqual(self.report['valid_updates']['BTC-USDT'],0)
+
+    def test_gap_not_fabricated(self):
+        with patch.object(s,'bingx',return_value=self.closed[:50]+self.closed[51:]):
+            w.validate_rest(self.latest,self.report)
+        self.assertIn('candle gaps',self.report['rest']['BTC-USDT']['error'])
+        self.assertEqual(self.report['valid_updates']['BTC-USDT'],0)
+
+    def test_conflicting_duplicate_fails(self):
+        with patch.object(s,'bingx',return_value=self.closed+[dict(self.closed[0],close='999')]):
+            w.validate_rest(self.latest,self.report)
+        self.assertIn('conflicting candle',self.report['rest']['BTC-USDT']['error'])
+
+    def test_reference_mismatch_fails_before_request(self):
+        with patch.object(s,'bingx') as api:
+            self.latest['BTC-USDT']=(self.row,self.observed+s.HOUR)
+            w.validate_rest(self.latest,self.report)
+        api.assert_not_called()
+        self.assertEqual(self.report['valid_updates']['BTC-USDT'],0)
+
+    def test_all_fifty_validate_across_boundary(self):
+        symbols=w.SYMBOLS_10+tuple(f'EX{i:02d}-USDT' for i in range(40))
+        report=w.fresh_report(180,symbols); report['pilot']='50-symbol'
+        latest=dict.fromkeys(symbols,(self.row,self.observed))
+        with patch.object(s,'bingx',return_value=self.closed) as api, patch.object(s,'now_ms',return_value=self.anchor+s.HOUR+100):
+            w.validate_rest(latest,report)
+        self.assertEqual(api.call_count,50)
+        self.assertTrue(all(c.kwargs['endTime']==self.anchor-1 for c in api.call_args_list))
+        self.assertEqual(report['valid_updates'],dict.fromkeys(symbols,1))
+        self.assertTrue(all(x['history_count']==200 for x in report['rest'].values()))
+
+
 if __name__ == '__main__':
     unittest.main()
