@@ -286,5 +286,69 @@ class MultiSymbolTests(unittest.TestCase):
         self.assertFalse(data['production_alerts'])
 
 
+
+class FiftySymbolTests(unittest.TestCase):
+    def setUp(self):
+        self.extra = tuple(f'EX{i:02d}-USDT' for i in range(45))
+        self.symbols = w.SYMBOLS_10 + self.extra[:40]
+        self.contracts = [dict(symbol=x, status=1, currency='USDT')
+                          for x in w.SYMBOLS_10+self.extra]
+        self.tickers = [dict(symbol=x, quoteVolume=100-i) for i,x in enumerate(self.extra)]
+        self.report = w.fresh_report(180, self.symbols)
+        self.report.update(pilot='50-symbol',
+                           acknowledgements=dict.fromkeys([x+'@kline_1h' for x in self.symbols]+[w.TRADE], True),
+                           candle_frames=dict.fromkeys(self.symbols, 2),
+                           valid_updates=dict.fromkeys(self.symbols, 1),
+                           rsi6=dict.fromkeys(self.symbols, 50.0),
+                           rest={x:{'history_count':200} for x in self.symbols},
+                           last_update_age_seconds=dict.fromkeys(self.symbols, 1),
+                           connections=1, ping=2, pong=2, trade_frames=1,
+                           same_hour=True, collection_seconds=180.1)
+
+    def test_selection_keeps_ten_and_ranks_active_contracts(self):
+        with patch.object(s,'bingx',side_effect=[self.contracts,[{'symbol':self.extra[0]}],self.tickers]):
+            self.assertEqual(w.select_symbols_50(), w.SYMBOLS_10+self.extra[1:41])
+
+    def test_selection_refuses_missing_previous_contract(self):
+        with patch.object(s,'bingx',side_effect=[self.contracts[1:],[],self.tickers]):
+            with self.assertRaises(ValueError):
+                w.select_symbols_50()
+
+    def test_selection_refuses_insufficient_candidates(self):
+        with patch.object(s,'bingx',side_effect=[self.contracts,[],self.tickers[:39]]):
+            with self.assertRaises(ValueError):
+                w.select_symbols_50()
+
+    def test_complete_fifty_gate(self):
+        self.assertTrue(w.scale_gate(self.report))
+
+    def test_fifty_gate_rejects_incomplete_history(self):
+        self.report['rest'][self.symbols[-1]]['history_count']=199
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['full_history'])
+
+    def test_fifty_gate_rejects_stale_or_missing_ack(self):
+        self.report['last_update_age_seconds'][self.symbols[-1]]=31
+        self.report['acknowledgements'].pop(self.symbols[-1]+'@kline_1h')
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['all_symbols_fresh'])
+        self.assertFalse(self.report['scale_checks']['all_acknowledged'])
+
+    def test_fifty_gate_rejects_truncated_symbol_set(self):
+        self.report['candle_frames'].pop(self.symbols[-1])
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['expected_symbol_set'])
+
+    def test_run_accepts_fifty_and_reports_missing_stream(self):
+        with patch.object(w,'collect',return_value={}), patch.object(w,'validate_rest'), \
+             patch.object(s,'summarize_metrics',return_value={}), \
+             patch.object(w.Path,'write_text') as write, patch('builtins.print'):
+            self.assertEqual(w.run(180,self.symbols),1)
+        data=json.loads(write.call_args.args[0])
+        self.assertEqual(data['pilot'],'50-symbol')
+        self.assertEqual(data['ws_coverage_pct'],0)
+        self.assertFalse(data['passed'])
+        self.assertFalse(data['production_alerts'])
+
 if __name__ == '__main__':
     unittest.main()
