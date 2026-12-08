@@ -13,6 +13,7 @@ on:
           - ws_probe
           - ws_probe_10
           - ws_probe_50
+          - ws_probe_100
         default: audit
         required: true
 
@@ -32,41 +33,55 @@ jobs:
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v5
+
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+
       - uses: actions/cache/restore@v5
         with:
           path: candle_cache.json
           key: candles-v12-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: candles-v12-
+
       - name: Unit tests
         run: |
           python -m compileall -q scanner.py monitor.py ws_probe.py soak.py
           python -m unittest -v
           rm -f report.json ws_report.json continuity_report.json
+
       - name: WebSocket pilot (read only)
         if: inputs.mode == 'ws_probe'
         run: |
           pip install -r requirements.txt
           python ws_probe.py
+
       - name: WebSocket 10-symbol pilot (read only)
         if: inputs.mode == 'ws_probe_10'
         run: |
           pip install -r requirements.txt
           python -u ws_probe.py --symbols 10
+
       - name: WebSocket 50-symbol pilot (read only)
         if: inputs.mode == 'ws_probe_50'
         run: |
           pip install -r requirements.txt
           python -u ws_probe.py --symbols 50
+
+      - name: WebSocket 100-symbol pilot (read only)
+        if: inputs.mode == 'ws_probe_100'
+        run: |
+          pip install -r requirements.txt
+          python -u ws_probe.py --symbols 100
+
       - name: Scan or test Telegram
-        if: inputs.mode != 'ws_probe' && inputs.mode != 'ws_probe_10' && inputs.mode != 'ws_probe_50'
+        if: inputs.mode == 'audit' || inputs.mode == 'telegram_test' || inputs.mode == 'live'
         env:
           MODE: ${{ inputs.mode }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -u scanner.py
+
       - name: Persist alert state
         if: always() && inputs.mode == 'live'
         run: |
@@ -79,11 +94,13 @@ jobs:
               git push origin HEAD:main
             fi
           fi
+
       - uses: actions/cache/save@v5
         if: always() && hashFiles('candle_cache.json') != ''
         with:
           path: candle_cache.json
           key: candles-v12-${{ github.run_id }}-${{ github.run_attempt }}
+
       - uses: actions/upload-artifact@v6
         if: always()
         with:
