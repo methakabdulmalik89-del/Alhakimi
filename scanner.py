@@ -12,14 +12,14 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from monitor import ScanMonitor
+from rest_rate_limiter import AdaptiveRestLimiter, retry_after_seconds
 
 BASE = 'https://open-api.bingx.com'
 HOUR = 3_600_000
 TZ = timezone(timedelta(hours=3))
 STATE = Path('state.json')
-LOCK = threading.Lock()
-NEXT = 0.0
-INTERVAL = 1.05  # conservative documented per-IP market endpoint limit
+REST_LIMITER = AdaptiveRestLimiter()
+REST_MAX_PACING_WAIT = 90.0  # per-attempt local wait budget; never bypass cooldown
 CACHE = Path(os.getenv("CANDLE_CACHE", "candle_cache.json"))
 CACHE_LOCK = threading.Lock()
 HISTORY = {}
@@ -72,25 +72,6 @@ def signal(value):
     return 'LONG' if value <= 5 else 'SHORT' if value >= 98 else None
 
 
-def pace():
-    global NEXT
-    while True:
-        with LOCK:
-            t = time.monotonic()
-            wait = NEXT-t
-            if wait <= 0:
-                NEXT = t+INTERVAL
-                return
-        time.sleep(wait)
-
-
-def slow_down():
-    global NEXT, INTERVAL
-    with LOCK:
-        INTERVAL = 1.1
-        NEXT = max(NEXT, time.monotonic() + 12)
-
-
 def event(level, message):
     print(f'{datetime.now(TZ).isoformat(timespec="milliseconds")} {level} {message}', flush=True)
 
@@ -100,7 +81,11 @@ def market_progress():
         counters = {k: METRICS.get(k, 0) for k in (
             'rest_attempts', 'rest_retries', 'rest_rate_limits', 'bulk_hits',
             'incremental_hits', 'full_history_hits', 'bulk_fetch_failed')}
-    event('INFO', 'MARKET METRICS ' + ' '.join(f'{k.upper()}={v}' for k, v in counters.items()))
+    state = REST_LIMITER.snapshot()
+    event('INFO', 'MARKET METRICS ' + ' '.join(f'{k.upper()}={v}' for k, v in counters.items())
+          + f' REST_INTERVAL={state["interval_seconds"]:.3f}'
+          + f' REST_COOLDOWN={state["cooldown_remaining_seconds"]:.3f}'
+          + f' REST_DEFERRED={state["deferred"]}')
 
 
 def track_delivery(monitor, future):
@@ -115,43 +100,75 @@ def track_delivery(monitor, future):
 
 
 def bingx(path, **params):
+    """V1.6.4.3: all public REST attempts share one adaptive limiter.
+
+    A pacing timeout defers the request without starting transport. A server
+    Retry-After longer than the local wait budget remains in force for all
+    callers. WebSocket and Telegram do not acquire this limiter.
+    """
     url = BASE + path + ('?' + urlencode(params) if params else '')
     last = 'unknown'
+    limiter = REST_LIMITER
     for attempt in range(3):
-        pace()
-        count("rest_attempts")
-        if attempt:
-            count('rest_retries')
-            event('WARNING', f'BingX RETRY {attempt+1}/3 endpoint={path}')
+        wait_start = time.monotonic()
+        try:
+            permit = limiter.acquire(max_wait=REST_MAX_PACING_WAIT)
+        except TimeoutError as exc:
+            count('rest_pacing_deferred')
+            event('WARNING', f'BingX REST pacing deferred endpoint={path}')
+            raise RuntimeError(f'REST pacing wait budget exceeded; last={last}') from exc
+        finally:
+            timing('rest_pacing_seconds', time.monotonic()-wait_start)
+        outcome = 'failure'
+        retry_after = None
         request_start = time.monotonic()
         try:
+            count('rest_attempts')
+            if attempt:
+                count('rest_retries')
+                event('WARNING', f'BingX RETRY {attempt+1}/3 endpoint={path}')
             req = Request(url, headers={'User-Agent': 'Alhakimi/1.4'})
             with urlopen(req, timeout=12) as response:
+                # Some API limit responses use HTTP 200 rather than 429.
+                headers = getattr(response, 'headers', None)
+                header = headers.get('Retry-After') if headers is not None else None
                 obj = json.load(response)
+            if not isinstance(obj, dict):
+                raise ValueError('invalid BingX response')
             code = str(obj.get('code'))
             if code == '0':
+                if 'data' not in obj:
+                    raise ValueError('missing BingX response data')
+                outcome = 'success'
                 return obj['data']
             last = 'API ' + code
-            event('WARNING', f'BingX API code={code if code.isdecimal() else "unknown"} endpoint={path}')
             if code == '100410':
+                outcome = 'rate_limit'
+                retry_after = retry_after_seconds(header)
                 count('rest_rate_limits')
-                slow_down()
-            elif code not in ('100500', '109500'):
+            event('WARNING', f'BingX API code={code if code.isdecimal() else "unknown"} endpoint={path}')
+            if code not in ('100410', '100500', '109500'):
                 raise RuntimeError(last)
         except HTTPError as e:
             last = f'HTTP {e.code}'
-            event('WARNING', f'BingX HTTP {e.code} endpoint={path}')
             if e.code == 429:
+                outcome = 'rate_limit'
+                retry_after = retry_after_seconds(e.headers.get('Retry-After') if e.headers is not None else None)
                 count('rest_rate_limits')
-                slow_down()
-            elif e.code < 500:
+            event('WARNING', f'BingX HTTP {e.code} endpoint={path}')
+            if e.code != 429 and e.code < 500:
                 raise RuntimeError(last) from None
         except (OSError, ValueError) as e:
             last = type(e).__name__
             event('WARNING', f'BingX {last} endpoint={path}')
         finally:
+            # Even unexpected exceptions release the permit; apply cooldown
+            # before another caller can start after this completion.
+            limiter.finish(permit, outcome, retry_after=retry_after)
             timing('rest_request_seconds', time.monotonic()-request_start)
-        time.sleep(2 ** attempt)
+        if attempt < 2 and outcome != 'rate_limit':
+            time.sleep(2 ** attempt)
+        # Rate limits already impose a shared cooldown; no duplicate sleep.
     raise RuntimeError(last)
 
 
