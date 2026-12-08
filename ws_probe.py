@@ -1,83 +1,215 @@
-"""Read-only REST + WebSocket pilot; no Telegram or production alerts."""
+"""V1.5.1 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import gzip
 import json
 import math
 import time
+import uuid
 from pathlib import Path
 import scanner as s
 
 URL = 'wss://open-api-swap.bingx.com/swap-market'
 SYMBOLS = ('BTC-USDT', 'ETH-USDT')
+TRADE = 'BTC-USDT@trade'  # independent transport control, never used for RSI
+
+
+def log(message):
+    print(f'{s.stamp(time.time())} WS {message}', flush=True)
 
 
 def decode(raw):
     if isinstance(raw, bytes):
-        raw = gzip.decompress(raw).decode() if raw.startswith(b'\x1f\x8b') else raw.decode()
+        return (gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else raw).decode('utf-8')
+    if not isinstance(raw, str):
+        raise ValueError('unexpected frame type')
     return raw
 
 
 def candle_event(raw, current):
+    """Keep the V1.3 interface and strict documented candle validation."""
     obj = json.loads(decode(raw))
-    if obj.get('code', 0) != 0:
+    if not isinstance(obj, dict):
+        raise ValueError('expected JSON object')
+    if str(obj.get('code', 0)) != '0':
         raise ValueError('subscription error')
     channel = obj.get('dataType', '')
     data = obj.get('data')
-    if not channel.endswith('@kline_1h') or not isinstance(data, dict) or 'K' not in data:
+    if not isinstance(channel, str) or not channel.endswith('@kline_1h'):
         return None
+    if not isinstance(data, dict) or 'K' not in data:
+        return None  # caller records unexpected payload shape
     symbol = data['s']
     k = data['K']
     t, price = int(k['t']), str(k['c'])
-    if channel != symbol+'@kline_1h' or t != s.hour(current) or not math.isfinite(float(price)) or float(price) <= 0:
+    if (channel != symbol+'@kline_1h' or t != s.hour(current)
+            or not math.isfinite(float(price)) or float(price) <= 0):
         raise ValueError('invalid current candle')
-    return symbol, {'time':t, 'close':price}
+    return symbol, {'time': t, 'close': price}
 
 
-def run(seconds=60):
+def fresh_report(seconds):
+    return dict(valid_updates=dict.fromkeys(SYMBOLS, 0),
+                candle_frames=dict.fromkeys(SYMBOLS, 0),
+                acknowledgements={}, subscriptions={}, connections=0,
+                connection_errors=0, disconnects=0, frames=0,
+                gzip_frames=0, ping=0, pong=0, trade_frames=0,
+                subscription_errors=0, invalid_updates=0, unknown_frames=0,
+                receive_timeouts=0, samples={}, rest={}, rsi6={},
+                duration_target_seconds=seconds, production_alerts=False)
+
+
+def sample(report, kind, raw):
+    """Bound output: maximum 3 public market examples per message category."""
+    items = report['samples'].setdefault(kind, [])
+    if len(items) < 3:
+        text = str(raw)[:1200]
+        items.append(text)
+        log(f'SAMPLE {kind}: {json.dumps(text, ensure_ascii=True)}')
+
+
+def handle_frame(ws, raw, report, requested, latest, current):
+    report['frames'] += 1
+    if isinstance(raw, bytes) and raw.startswith(b'\x1f\x8b'):
+        report['gzip_frames'] += 1
+    try:
+        text = decode(raw)
+    except (OSError, EOFError, UnicodeError, ValueError) as exc:
+        report['invalid_updates'] += 1
+        sample(report, 'decode_error', type(exc).__name__)
+        return
+    if text == 'Ping':
+        report['ping'] += 1
+        ws.send('Pong')
+        report['pong'] += 1
+        return
+    if text == 'Pong':
+        sample(report, 'pong_response', text)
+        return
+    try:
+        obj = json.loads(text)
+        if not isinstance(obj, dict):
+            raise ValueError('expected JSON object')
+        code = str(obj.get('code', 0))
+        channel = obj.get('dataType', '')
+        req_id = str(obj.get('id', ''))
+        if code != '0':
+            report['subscription_errors'] += 1
+            sample(report, 'api_error', text)
+            return
+        if req_id in requested and not obj.get('data') and 'code' in obj:
+            topic = requested[req_id]
+            report['acknowledgements'][topic] = True
+            sample(report, 'ack', text)
+            return
+        if channel == TRADE and isinstance(obj.get('data'), list) and obj['data']:
+            report['trade_frames'] += 1
+            sample(report, 'trade', text)
+            return
+        if channel in tuple(symbol+'@kline_1h' for symbol in SYMBOLS):
+            result = candle_event(text, current)
+            if result is None:
+                raise ValueError('unexpected candle payload shape')
+            symbol, row = result
+            report['candle_frames'][symbol] += 1
+            latest[symbol] = (row, current)
+            sample(report, 'candle_'+symbol, text)
+            return
+        report['unknown_frames'] += 1
+        sample(report, 'unknown', text)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
+        report['invalid_updates'] += 1
+        sample(report, 'invalid', f'{type(exc).__name__}: {exc}; {text}')
+
+
+def collect(seconds, report):
     import websocket
-    bases = {}
-    for symbol in SYMBOLS:
-        rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
-        s.validate_candles(rows, 0, s.now_ms())
-        bases[symbol] = sorted(rows,key=lambda r:int(r['time']))[:-1]
-    counts = dict.fromkeys(SYMBOLS, 0)
-    invalid = disconnects = 0
+    latest = {}
     deadline = time.monotonic()+seconds
+    next_progress = time.monotonic()+10
+    topics = [symbol+'@kline_1h' for symbol in SYMBOLS]+[TRADE]
     while time.monotonic() < deadline:
         ws = None
         try:
-            ws = websocket.create_connection(URL, timeout=10)
-            for i,symbol in enumerate(SYMBOLS):
-                ws.send(json.dumps({'id':str(i+1),'reqType':'sub','dataType':symbol+'@kline_1h'}))
+            ws = websocket.create_connection(URL, timeout=min(10, max(.1, deadline-time.monotonic())))
+            report['connections'] += 1
+            log('CONNECTED '+URL)
+            requested = {}
+            for topic in topics:
+                req_id = str(uuid.uuid4())
+                requested[req_id] = topic
+                ws.send(json.dumps({'id':req_id,'reqType':'sub','dataType':topic}))
+                report['subscriptions'][topic] = report['subscriptions'].get(topic, 0)+1
+                log('SUBMITTED '+topic+' id='+req_id)
             while time.monotonic() < deadline:
                 ws.settimeout(min(5,max(.1,deadline-time.monotonic())))
                 try:
-                    raw = decode(ws.recv())
+                    raw = ws.recv()
                 except websocket.WebSocketTimeoutException:
-                    continue
-                if raw == 'Ping':
-                    ws.send('Pong'); continue
-                if not raw:
-                    raise OSError('closed stream')
-                try:
-                    current = s.now_ms()
-                    event = candle_event(raw,current)
-                    if event is None: continue
-                    symbol,row = event
-                    if symbol not in bases: continue
-                    s.validate_candles(bases[symbol]+[row],0,current)
-                    counts[symbol] += 1
-                except (ValueError, KeyError, TypeError):
-                    invalid += 1
-        except (OSError, websocket.WebSocketException):
-            disconnects += 1
+                    report['receive_timeouts'] += 1
+                else:
+                    if raw is None or raw == '' or raw == b'':
+                        raise OSError('closed stream')
+                    handle_frame(ws, raw, report, requested, latest, s.now_ms())
+                if time.monotonic() >= next_progress:
+                    log(f"PROGRESS frames={report['frames']} candles={report['candle_frames']} "
+                        f"trades={report['trade_frames']} ping={report['ping']} "
+                        f"acks={len(report['acknowledgements'])} invalid={report['invalid_updates']}")
+                    next_progress = time.monotonic()+10
+        except (OSError, websocket.WebSocketException) as exc:
+            key = 'connection_errors' if ws is None else 'disconnects'
+            report[key] += 1
+            sample(report, key, f'{type(exc).__name__}: {exc}')
             time.sleep(min(2,max(0,deadline-time.monotonic())))
         finally:
             if ws is not None:
-                ws.close()
-    report = {'valid_updates':counts,'invalid_updates':invalid,'disconnects':disconnects,'duration_target_seconds':seconds,'production_alerts':False}
-    Path('ws_report.json').write_text(json.dumps(report,indent=2))
-    print(json.dumps(report,indent=2))
-    return int(not all(counts.values()) or invalid or disconnects)
+                try:
+                    ws.close(timeout=1)
+                except (OSError, websocket.WebSocketException) as exc:
+                    sample(report, 'close_error', type(exc).__name__)
+    return latest
+
+
+def validate_rest(latest, report):
+    """REST is independent of transport. Only a received candle can pass RSI."""
+    for symbol in SYMBOLS:
+        try:
+            rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
+            if symbol not in latest:
+                s.validate_candles(rows, 0, s.now_ms())
+                report['rest'][symbol] = {'status':'ok', 'rsi_validation':'no_ws_candle'}
+                log(f'REST OK {symbol}; no WS candle to validate')
+                continue
+            row, observed = latest[symbol]
+            # Keep only candles strictly before the observed hour, not future data.
+            history = sorted((r for r in rows if int(r['time']) < row['time']), key=lambda r:int(r['time']))[-199:]
+            _, _, value, count = s.validate_candles(history+[row], 0, observed)
+            report['rest'][symbol] = {'status':'ok','history_count':count}
+            report['rsi6'][symbol] = value
+            report['valid_updates'][symbol] = 1  # one latest observation validated per symbol
+            log(f'RSI VALIDATED {symbol} RSI6={value:.6f} candles={count}')
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+            report['rest'][symbol] = {'status':'failed','error':f'{type(exc).__name__}: {exc}'[:300]}
+            log(f'REST/RSI FAILED {symbol}: {type(exc).__name__}: {exc}')
+
+
+def run(seconds=60):
+    report = fresh_report(seconds)
+    latest = {}
+    try:
+        log('DIAGNOSTIC START; WebSocket first, REST validation second')
+        latest = collect(seconds, report)
+        validate_rest(latest, report)
+    except Exception as exc:
+        # Preserve evidence for unexpected diagnostic failures; never mark success.
+        report['fatal'] = f'{type(exc).__name__}: {exc}'[:500]
+        log('FATAL '+report['fatal'])
+    finally:
+        report['rest_metrics'] = s.summarize_metrics()
+        report['passed'] = bool(all(report['valid_updates'].values()) and not any(
+            report.get(k) for k in ('invalid_updates','subscription_errors','disconnects','connection_errors','fatal')))
+        Path('ws_report.json').write_text(json.dumps(report,indent=2), encoding='utf-8')
+        print(json.dumps(report,indent=2), flush=True)
+    return int(not report['passed'])
+
 
 if __name__ == '__main__':
     raise SystemExit(run())
