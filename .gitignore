@@ -13,3 +13,6 @@ continuity_report.json
 *.sqlite3-wal
 *.sqlite3-shm
 hybrid_report.json
+
+# V1.6.6 - Full-market hybrid audit
+hybrid_market_report.json
