@@ -1,4 +1,5 @@
-"""V1.5.3 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.5 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+import argparse
 import gzip
 import json
 import math
@@ -9,6 +10,8 @@ import scanner as s
 
 URL = 'wss://open-api-swap.bingx.com/swap-market'
 SYMBOLS = ('BTC-USDT', 'ETH-USDT')
+SYMBOLS_10 = SYMBOLS + ('SOL-USDT', 'XRP-USDT', 'BNB-USDT', 'DOGE-USDT',
+                        'ADA-USDT', 'LINK-USDT', 'AVAX-USDT', 'DOT-USDT')
 TRADE = 'BTC-USDT@trade'  # independent transport control, never used for RSI
 
 
@@ -63,9 +66,9 @@ def candle_event(raw, current):
     return symbol, {'time': t, 'close': price}
 
 
-def fresh_report(seconds):
-    return dict(valid_updates=dict.fromkeys(SYMBOLS, 0),
-                candle_frames=dict.fromkeys(SYMBOLS, 0),
+def fresh_report(seconds, symbols=SYMBOLS):
+    return dict(valid_updates=dict.fromkeys(symbols, 0),
+                candle_frames=dict.fromkeys(symbols, 0),
                 acknowledgements={}, subscriptions={}, connections=0,
                 connection_errors=0, disconnects=0, frames=0,
                 gzip_frames=0, ping=0, pong=0, trade_frames=0,
@@ -121,7 +124,7 @@ def handle_frame(ws, raw, report, requested, latest, current):
             report['trade_frames'] += 1
             sample(report, 'trade', text)
             return
-        if channel in tuple(symbol+'@kline_1h' for symbol in SYMBOLS):
+        if channel in tuple(symbol+'@kline_1h' for symbol in report['candle_frames']):
             result = candle_event(text, current)
             if result is None:
                 raise ValueError('unexpected candle payload shape')
@@ -142,7 +145,7 @@ def collect(seconds, report):
     latest = {}
     deadline = time.monotonic()+seconds
     next_progress = time.monotonic()+10
-    topics = [symbol+'@kline_1h' for symbol in SYMBOLS]+[TRADE]
+    topics = [symbol+'@kline_1h' for symbol in report['candle_frames']]+[TRADE]
     while time.monotonic() < deadline:
         ws = None
         try:
@@ -187,7 +190,7 @@ def collect(seconds, report):
 
 def validate_rest(latest, report):
     """REST is independent of transport. Only a received candle can pass RSI."""
-    for symbol in SYMBOLS:
+    for symbol in report['valid_updates']:
         try:
             rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
             if symbol not in latest:
@@ -208,25 +211,67 @@ def validate_rest(latest, report):
             log(f'REST/RSI FAILED {symbol}: {type(exc).__name__}: {exc}')
 
 
-def run(seconds=60):
-    report = fresh_report(seconds)
+def scale_gate(report):
+    """Stricter ten-symbol pilot: transport, freshness and RSI coverage."""
+    symbols = SYMBOLS_10
+    topics = [symbol+'@kline_1h' for symbol in symbols]+[TRADE]
+    checks = {
+        'all_acknowledged': all(report['acknowledgements'].get(t) is True for t in topics),
+        'all_symbols_streaming': all(report['candle_frames'].get(x, 0) >= 2 for x in symbols),
+        'all_symbols_fresh': all(0 <= report['last_update_age_seconds'].get(x, float('inf')) <= 30 for x in symbols),
+        'all_rsi_validated': all(report['valid_updates'].get(x) == 1 and
+            isinstance(report['rsi6'].get(x), (int, float)) and
+            0 <= report['rsi6'][x] <= 100 for x in symbols),
+        'heartbeat_ok': report['ping'] > 0 and report['ping'] == report['pong'],
+        'trade_control_ok': report['trade_frames'] > 0,
+        'single_connection': report['connections'] == 1,
+        'same_hour': report.get('same_hour') is True,
+        'duration_ok': report.get('collection_seconds', 0) >= report['duration_target_seconds'],
+        'no_errors': not any(report.get(k) for k in ('invalid_updates','subscription_errors',
+            'disconnects','connection_errors','fatal')),
+    }
+    report['scale_checks'] = checks
+    return all(checks.values())
+
+
+def run(seconds=60, symbols=SYMBOLS):
+    if tuple(symbols) not in (SYMBOLS, SYMBOLS_10):
+        raise ValueError('unsupported pilot symbol set')
+    multi = tuple(symbols) == SYMBOLS_10
+    report = fresh_report(seconds, symbols)
     latest = {}
+    if multi:
+        report.update(pilot='10-symbol', last_update_age_seconds={}, same_hour=False,
+                      collection_seconds=0, scale_checks={})
     try:
-        log('DIAGNOSTIC START; WebSocket first, REST validation second')
+        log(f'DIAGNOSTIC START; symbols={len(symbols)}; WebSocket first, REST validation second')
+        start_wall, start_mono = s.now_ms(), time.monotonic()
         latest = collect(seconds, report)
+        if multi:
+            end_wall = s.now_ms()
+            report['collection_seconds'] = time.monotonic()-start_mono
+            report['same_hour'] = s.hour(start_wall) == s.hour(end_wall)
+            report['last_update_age_seconds'] = {
+                symbol: (end_wall-observed)/1000 for symbol, (_, observed) in latest.items()}
         validate_rest(latest, report)
     except Exception as exc:
-        # Preserve evidence for unexpected diagnostic failures; never mark success.
         report['fatal'] = f'{type(exc).__name__}: {exc}'[:500]
         log('FATAL '+report['fatal'])
     finally:
         report['rest_metrics'] = s.summarize_metrics()
-        report['passed'] = bool(all(report['valid_updates'].values()) and not any(
-            report.get(k) for k in ('invalid_updates','subscription_errors','disconnects','connection_errors','fatal')))
+        report['passed'] = scale_gate(report) if multi else bool(
+            all(report['valid_updates'].values()) and not any(report.get(k) for k in
+            ('invalid_updates','subscription_errors','disconnects','connection_errors','fatal')))
+        if multi:
+            report['ws_coverage_pct'] = 100 * sum(n > 0 for n in report['candle_frames'].values()) / len(symbols)
+            report['rsi_coverage_pct'] = 100 * sum(n == 1 for n in report['valid_updates'].values()) / len(symbols)
         Path('ws_report.json').write_text(json.dumps(report,indent=2), encoding='utf-8')
         print(json.dumps(report,indent=2), flush=True)
     return int(not report['passed'])
 
 
 if __name__ == '__main__':
-    raise SystemExit(run())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--symbols', type=int, choices=(2, 10), default=2)
+    args = parser.parse_args()
+    raise SystemExit(run(120, SYMBOLS_10) if args.symbols == 10 else run())
