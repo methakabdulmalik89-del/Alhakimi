@@ -1,4 +1,4 @@
-"""Offline regression tests for Alhakimi V1.5.1 WebSocket diagnostics."""
+"""Offline regression tests for Alhakimi V1.5.3 WebSocket diagnostics."""
 import gzip
 import json
 import unittest
@@ -98,6 +98,80 @@ class WebSocketDiagnosticTests(unittest.TestCase):
         for symbol in w.SYMBOLS:
             self.assertEqual(self.report['valid_updates'][symbol], 1)
             self.assertEqual(self.report['rest'][symbol]['history_count'], 200)
+            self.assertAlmostEqual(self.report['rsi6'][symbol], expected, places=12)
+
+    def observed_frame(self, symbol='BTC-USDT', stamp=1796698800000):
+        # Transcribed from actual run #7, not a live network request.
+        rows = {
+            'BTC-USDT': {'c':'46589.5','o':'46811.4','h':'46874.5',
+                         'l':'46545.6','v':'166.8871'},
+            'ETH-USDT': {'c':'1425.52','o':'1428.75','h':'1431.37',
+                         'l':'1423.28','v':'3960.07'},
+        }
+        return {'code':0,'dataType':symbol+'@kline_1h','s':symbol,
+                'data':[dict(rows[symbol], T=stamp)]}
+
+    def test_observed_btc_gzip_frame(self):
+        now = 1796699272176
+        raw = gzip.compress(json.dumps(self.observed_frame()).encode())
+        self.assertEqual(w.candle_event(raw, now),
+                         ('BTC-USDT', {'time':1796698800000,'close':'46589.5'}))
+        w.handle_frame(self.ws, raw, self.report, self.requested, self.latest, now)
+        self.assertEqual(self.report['candle_frames']['BTC-USDT'], 1)
+        self.assertEqual(self.report['invalid_updates'], 0)
+
+    def test_observed_eth_frame(self):
+        raw = json.dumps(self.observed_frame('ETH-USDT'))
+        self.assertEqual(w.candle_event(raw, 1796699272176),
+                         ('ETH-USDT', {'time':1796698800000,'close':'1425.52'}))
+
+    def test_observed_timestamp_rejection(self):
+        for stamp in (self.hour-s.HOUR, self.hour+s.HOUR, self.hour+1,
+                      self.hour/1000, float(self.hour)+0.5, True):
+            with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                w.candle_event(json.dumps(self.observed_frame(stamp=stamp)), self.now)
+
+    def test_observed_symbol_mismatch(self):
+        for field in ('outer', 'inner'):
+            frame = self.observed_frame(stamp=self.hour)
+            if field == 'outer':
+                frame['s'] = 'ETH-USDT'
+            else:
+                frame['data'][0]['s'] = 'ETH-USDT'
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                w.candle_event(json.dumps(frame), self.now)
+
+    def test_observed_invalid_prices(self):
+        for price in ('NaN', 'inf', '0', '-1', None, True):
+            frame = self.observed_frame(stamp=self.hour)
+            frame['data'][0]['c'] = price
+            with self.subTest(price=price), self.assertRaises(ValueError):
+                w.candle_event(json.dumps(frame), self.now)
+
+    def test_observed_empty_ambiguous_and_missing_time(self):
+        frame = self.observed_frame(stamp=self.hour)
+        row = frame['data'][0]
+        for data in ([], [row, row], [None]):
+            frame['data'] = data
+            self.handle(json.dumps(frame))
+        frame['data'] = [{'c':'109','t':self.hour}]
+        self.handle(json.dumps(frame))
+        self.assertEqual(self.report['invalid_updates'], 4)
+        self.assertFalse(self.latest)
+
+    def test_observed_frames_rest_rsi_integration(self):
+        for symbol in w.SYMBOLS:
+            frame = self.observed_frame(symbol, self.hour)
+            frame['data'][0]['c'] = '109'
+            self.handle(gzip.compress(json.dumps(frame).encode()))
+        self.assertEqual(self.report['candle_frames'], dict.fromkeys(w.SYMBOLS, 1))
+        self.assertEqual(self.report['invalid_updates'], 0)
+        with patch.object(s, 'bingx', return_value=self.rows):
+            w.validate_rest(self.latest, self.report)
+        expected = s.validate_candles(self.rows[:-1]+[
+            {'time':self.hour,'close':'109'}], 0, self.now)[2]
+        for symbol in w.SYMBOLS:
+            self.assertEqual(self.report['valid_updates'][symbol], 1)
             self.assertAlmostEqual(self.report['rsi6'][symbol], expected, places=12)
 
     def test_run_pass_gate_and_report(self):
