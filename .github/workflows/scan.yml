@@ -16,6 +16,7 @@ on:
           - ws_probe_100
           - ws_probe_all
           - hybrid_probe_10
+          - hybrid_probe_all
         default: audit
         required: true
 
@@ -28,7 +29,7 @@ concurrency:
 
 jobs:
   scan:
-    if: github.ref == 'refs/heads/main' && inputs.mode != 'ws_probe_all' && inputs.mode != 'hybrid_probe_10'
+    if: github.ref == 'refs/heads/main' && inputs.mode != 'ws_probe_all' && inputs.mode != 'hybrid_probe_10' && inputs.mode != 'hybrid_probe_all'
     runs-on: ubuntu-latest
     timeout-minutes: 55
 
@@ -48,6 +49,9 @@ jobs:
           key: candles-v12-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: candles-v12-
 
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
       - name: Unit tests
         run: |
           python -m compileall -q scanner.py monitor.py ws_probe.py soak.py
@@ -57,25 +61,21 @@ jobs:
       - name: WebSocket pilot (read only)
         if: inputs.mode == 'ws_probe'
         run: |
-          pip install -r requirements.txt
           python ws_probe.py
 
       - name: WebSocket 10-symbol pilot (read only)
         if: inputs.mode == 'ws_probe_10'
         run: |
-          pip install -r requirements.txt
           python -u ws_probe.py --symbols 10
 
       - name: WebSocket 50-symbol pilot (read only)
         if: inputs.mode == 'ws_probe_50'
         run: |
-          pip install -r requirements.txt
           python -u ws_probe.py --symbols 50
 
       - name: WebSocket 100-symbol pilot (read only)
         if: inputs.mode == 'ws_probe_100'
         run: |
-          pip install -r requirements.txt
           python -u ws_probe.py --symbols 100
 
       - name: Scan or test Telegram
@@ -202,4 +202,48 @@ jobs:
         with:
           name: alhakimi-hybrid-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: hybrid_report.json
+          if-no-files-found: warn
+
+  scan_hybrid_full_market:
+    name: Full market hybrid REST WebSocket rollover audit (read only)
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'hybrid_probe_all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+
+    permissions:
+      contents: read
+
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Unit tests
+        run: |
+          python -m compileall -q .
+          python -m unittest -v
+          rm -f hybrid_market_report.json
+
+      - name: Full market hybrid rollover and signal audit (read only)
+        timeout-minutes: 200
+        run: python -u hybrid_market_probe.py --report hybrid_market_report.json
+
+      - name: Upload full market hybrid diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: alhakimi-hybrid-full-market-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: hybrid_market_report.json
           if-no-files-found: warn
