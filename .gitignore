@@ -6,3 +6,10 @@ report.json
 ws_report.json
 session-*.json
 continuity_report.json
+
+# V1.6.3 - Hybrid history storage
+*.sqlite3
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+hybrid_report.json
