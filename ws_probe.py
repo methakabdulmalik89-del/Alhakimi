@@ -1,4 +1,4 @@
-"""V1.5.6 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.6.5 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import argparse
 import gzip
 import json
@@ -220,23 +220,57 @@ def collect(seconds, report):
     return latest
 
 
+def anchored_history(symbol, row, observed):
+    """Fetch exactly the 199 closed hours preceding the captured WS candle."""
+    anchor = row['time']
+    if anchor != s.hour(observed):
+        raise ValueError('WS reference hour mismatch')
+    first = anchor - 199 * s.HOUR
+    params = dict(symbol=symbol, interval='1h', limit=200)
+    def window(rows):
+        if not isinstance(rows, list):
+            raise ValueError('invalid candle response')
+        return sorted((r for r in rows if first <= int(r['time']) < anchor),
+                      key=lambda r: int(r['time']))
+    history = window(s.bingx('/openApi/swap/v3/quote/klines',
+                             **params, endTime=anchor-1))
+    recovery = False
+    if len({int(r['time']) for r in history}) < 199:
+        # One bounded recovery if the server returns a moving/latest window.
+        # Request enough extra rows for elapsed hours, then filter locally.
+        elapsed = max(0, (s.hour(s.now_ms()) - anchor) // s.HOUR)
+        limit = min(1440, 200 + max(2, elapsed + 1))
+        recovery = True
+        log(f'HISTORY RECOVERY {symbol} anchor={anchor} limit={limit}')
+        history = window(s.bingx('/openApi/swap/v3/quote/klines',
+                                 symbol=symbol, interval='1h', limit=limit))
+    return history, recovery
+
+
 def validate_rest(latest, report):
     """REST is independent of transport. Only a received candle can pass RSI."""
     for symbol in report['valid_updates']:
         try:
-            rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
             if symbol not in latest:
+                rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
                 s.validate_candles(rows, 0, s.now_ms())
                 report['rest'][symbol] = {'status':'ok', 'rsi_validation':'no_ws_candle'}
                 log(f'REST OK {symbol}; no WS candle to validate')
                 continue
             row, observed = latest[symbol]
             # Keep only candles strictly before the observed hour, not future data.
-            history = sorted((r for r in rows if int(r['time']) < row['time']), key=lambda r:int(r['time']))[-199:]
+            fifty = report.get('pilot') == '50-symbol'
+            if fifty:
+                history, recovery = anchored_history(symbol, row, observed)
+            else:
+                rows = s.bingx('/openApi/swap/v3/quote/klines', symbol=symbol, interval='1h', limit=200)
+                history = sorted((r for r in rows if int(r['time']) < row['time']), key=lambda r:int(r['time']))[-199:]
             _, _, value, count = s.validate_candles(history+[row], 0, observed)
             if report.get('pilot') == '50-symbol' and count != 200:
                 raise ValueError(f'50-symbol pilot requires 200 candles, got {count}')
             report['rest'][symbol] = {'status':'ok','history_count':count}
+            if fifty:
+                report['rest'][symbol].update(reference_hour=row['time'], history_recovery=recovery)
             report['rsi6'][symbol] = value
             report['valid_updates'][symbol] = 1  # one latest observation validated per symbol
             log(f'RSI VALIDATED {symbol} RSI6={value:.6f} candles={count}')
