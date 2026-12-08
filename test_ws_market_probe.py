@@ -1,4 +1,4 @@
-"""V1.5.8.3: offline regression tests for full-market qualification/rollover.
+"""V1.5.8.5.3: offline regression tests for full-market qualification/rollover.
 No real network, Telegram, production state, or waiting for a real hour.
 """
 import copy
@@ -170,11 +170,16 @@ class UniverseTests(OfflineTest):
 
     def test_universe_unresolved_fails(self):
         with patch.object(u, 'discover_active', return_value=('A-USDT', 'B-USDT')), \
-             patch.object(u, 'qualify_symbol', side_effect=[eligible(), {'status': 'unresolved'}]), \
-             patch('builtins.print'):
+             patch.object(u, 'qualify_symbol', side_effect=[eligible()] + [{'status': 'unresolved'}] * 3) as qualify, \
+             patch.object(u.time, 'sleep') as sleep, patch('builtins.print'):
             r = u.qualify_universe()
         self.assertFalse(r['passed'])
         self.assertEqual(r['unresolved'], ['B-USDT'])
+        self.assertEqual(r['deferred_rounds'], 2)
+        self.assertEqual(qualify.call_count, 4)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertTrue(r['accounting_ok'])
+        self.assertNotIn('fatal', r)
 
     def test_universe_changes_fail(self):
         with patch.object(u, 'discover_active', side_effect=[('A-USDT',), ('A-USDT', 'B-USDT')]), \
@@ -523,6 +528,224 @@ class RunTests(OfflineTest):
                 self.assertEqual(data['rollover_passed'], recheck)
                 self.assertEqual(data['rsi_coverage_pct'], 100.0)
                 self.assertFalse(data['production_alerts'])
+
+
+
+class DeferredQualificationTests(OfflineTest):
+    def run_sweep(self, active, outcomes):
+        with patch.object(u, 'discover_active', return_value=tuple(active)), \
+             patch.object(u, 'qualify_symbol', side_effect=outcomes) as qualify, \
+             patch.object(u.time, 'sleep') as sleep, patch('builtins.print'):
+            report = u.qualify_universe()
+        return report, [c.args[0] for c in qualify.call_args_list], sleep
+
+    def test_recover_first_round_only_unresolved(self):
+        old = {'status': 'unresolved', 'attempts': [
+            {'status': 'unresolved', 'reason': 'hour changed during request'},
+            {'status': 'unresolved', 'reason': 'current candle unavailable'}]}
+        r, calls, sleep = self.run_sweep(('A-USDT', 'BTR-USDT', 'C-USDT'),
+                                        [eligible(), old, eligible(), eligible()])
+        self.assertTrue(r['passed'])
+        self.assertEqual(calls, ['A-USDT', 'BTR-USDT', 'C-USDT', 'BTR-USDT'])
+        self.assertEqual(r['eligible'], ['A-USDT', 'BTR-USDT', 'C-USDT'])
+        self.assertEqual(r['unresolved_count'], 0)
+        self.assertEqual(r['deferred_rounds'], 1)
+        self.assertEqual(r['deferred_retries']['BTR-USDT'][0]['previous'], old)
+        self.assertEqual(r['results']['BTR-USDT'], eligible())
+        sleep.assert_called_once_with(u.DEFERRED_RETRY_DELAY_SECONDS)
+        self.assertEqual(m.require_universe(r), (tuple(r['eligible']),))
+
+    def test_second_round_retries_only_remaining_contracts(self):
+        bad = {'status': 'unresolved', 'attempts': []}
+        r, calls, sleep = self.run_sweep(('A-USDT', 'B-USDT', 'C-USDT'),
+            [eligible(), bad, bad, eligible(), bad, eligible()])
+        self.assertTrue(r['passed'])
+        self.assertEqual(calls, ['A-USDT', 'B-USDT', 'C-USDT', 'B-USDT', 'C-USDT', 'C-USDT'])
+        self.assertEqual(r['deferred_rounds'], 2)
+        self.assertEqual(len(r['deferred_retries']['B-USDT']), 1)
+        self.assertEqual([a['round'] for a in r['deferred_retries']['C-USDT']], [1, 2])
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(r['eligible_count'], 3)
+        self.assertEqual(r['unresolved_count'], 0)
+
+    def test_deferred_short_history_is_not_eligible(self):
+        bad = {'status': 'unresolved'}
+        short = dict(short_history(), attempts=[short_history(), short_history()])
+        r, calls, sleep = self.run_sweep(('A-USDT', 'B-USDT'), [eligible(), bad, short])
+        self.assertTrue(r['passed'])
+        self.assertEqual(r['short_history'], ['B-USDT'])
+        self.assertEqual(r['eligible'], ['A-USDT'])
+        self.assertEqual(r['results']['B-USDT'], short)
+        self.assertEqual(calls, ['A-USDT', 'B-USDT', 'B-USDT'])
+        sleep.assert_called_once()
+
+    def test_no_deferred_calls_for_resolved_inventory(self):
+        r, calls, sleep = self.run_sweep(('A-USDT', 'B-USDT'), [eligible(), short_history()])
+        self.assertTrue(r['passed'])
+        self.assertEqual(calls, ['A-USDT', 'B-USDT'])
+        self.assertEqual(r['deferred_rounds'], 0)
+        self.assertEqual(r['deferred_retries'], {})
+        sleep.assert_not_called()
+
+    def test_budget_prevents_deferred_wait(self):
+        with patch.object(u, 'discover_active', return_value=('A-USDT',)), \
+             patch.object(u, 'qualify_symbol', return_value={'status': 'unresolved'}) as qualify, \
+             patch.object(u.time, 'monotonic', side_effect=[0, 0, 1790, 1790]), \
+             patch.object(u.time, 'sleep') as sleep, patch('builtins.print'):
+            r = u.qualify_universe()
+        self.assertFalse(r['passed'])
+        self.assertIn('budget exhausted before deferred retry', r['fatal'])
+        self.assertEqual(r['unresolved'], ['A-USDT'])
+        self.assertEqual(r['unchecked_count'], 0)
+        self.assertEqual(r['deferred_rounds'], 0)
+        qualify.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_budget_expires_during_deferred_wait(self):
+        clock = [0]
+        def sleep(seconds):
+            clock[0] = u.MAX_QUALIFICATION_SECONDS
+        with patch.object(u, 'discover_active', return_value=('A-USDT',)), \
+             patch.object(u, 'qualify_symbol', return_value={'status': 'unresolved'}) as qualify, \
+             patch.object(u.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(u.time, 'sleep', side_effect=sleep), patch('builtins.print'):
+            r = u.qualify_universe()
+        self.assertFalse(r['passed'])
+        self.assertIn('budget exceeded during deferred retry', r['fatal'])
+        self.assertEqual(r['unresolved'], ['A-USDT'])
+        qualify.assert_called_once()
+
+    def test_rollover_failure_recovered_with_real_qualification(self):
+        later = HOUR + s.HOUR
+        # BTR starts before the boundary, then receives the old candle.
+        # The deferred pass receives 200 real consecutive new-hour candles.
+        clock = [NOW, later-1, later, later+1, later+2,
+                 later+20_000, later+20_001, later+20_002]
+        with patch.object(u, 'discover_active', return_value=('BTR-USDT',)), \
+             patch.object(s, 'now_ms', side_effect=clock), \
+             patch.object(s, 'bingx', side_effect=[candles(), candles(), candles(anchor=later)]) as api, \
+             patch.object(u.time, 'sleep'), patch('builtins.print'):
+            r = u.qualify_universe()
+        self.assertTrue(r['passed'])
+        self.assertEqual(api.call_count, 3)
+        history = r['deferred_retries']['BTR-USDT'][0]['previous']['attempts']
+        self.assertIn('hour changed during request', history[0]['reason'])
+        self.assertIn('current candle unavailable', history[1]['reason'])
+        self.assertEqual(r['results']['BTR-USDT']['reference_hour'], later)
+        self.assertEqual(r['results']['BTR-USDT']['history_count'], 200)
+
+    def test_inventory_change_after_recovery_still_fails(self):
+        with patch.object(u, 'discover_active', side_effect=[('A-USDT',), ('A-USDT', 'B-USDT')]), \
+             patch.object(u, 'qualify_symbol', side_effect=[{'status': 'unresolved'}, eligible()]), \
+             patch.object(u.time, 'sleep'), patch('builtins.print'):
+            r = u.qualify_universe()
+        self.assertFalse(r['passed'])
+        self.assertTrue(r['universe_changed'])
+        self.assertEqual(r['added'], ['B-USDT'])
+        self.assertEqual(r['eligible_count'], 1)
+        self.assertEqual(r['unresolved_count'], 0)
+
+
+class FailureReportTests(OfflineTest):
+    def execute(self, r, **overrides):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'ws_report.json'
+            defaults = dict(align_start=Mock(return_value=HOUR),
+                            collect_all=Mock(side_effect=AssertionError('unexpected collection')),
+                            validate_market=Mock(side_effect=AssertionError('unexpected REST validation')),
+                            recheck_universe=Mock(side_effect=AssertionError('unexpected recheck')))
+            defaults.update(overrides)
+            with patch.object(m, 'REPORT', path), \
+                 patch.object(u, 'qualify_universe', return_value=r), \
+                 patch.multiple(m, **defaults), \
+                 patch.object(s, 'summarize_metrics', return_value={}):
+                code = m.run()
+                data = json.loads(path.read_text())
+        return code, data, defaults
+
+    def test_run22_counts_preserved_without_websocket(self):
+        r = universe(542, short=2)
+        r['active'] = sorted(r['active'] + ['BTR-USDT'])
+        r['active_at_end'] = r['active'].copy()
+        r['unresolved'] = ['BTR-USDT']
+        r['results']['BTR-USDT'] = {'status': 'unresolved'}
+        r['passed'] = False
+        code, data, mocks = self.execute(r)
+        self.assertEqual(code, 1)
+        self.assertEqual((data['active_count'], data['eligible_count'],
+                          data['short_history_count'], data['unresolved_count'],
+                          data['unchecked_count']), (545, 542, 2, 1, 0))
+        self.assertEqual(data['stage'], 'qualification')
+        self.assertFalse(data['universe_qualified'])
+        self.assertFalse(data['ws_started'])
+        self.assertFalse(data['rest_validation_started'])
+        self.assertFalse(data['rollover_passed'])
+        self.assertFalse(data['production_alerts'])
+        self.assertEqual(data['ws_coverage_pct'], 0.0)
+        self.assertEqual(data['rsi_coverage_pct'], 0.0)
+        self.assertEqual(data['rollover_symbols'], 0)
+        for fn in mocks.values():
+            fn.assert_not_called()
+
+    def test_alignment_failure_preserves_qualification(self):
+        code, data, mocks = self.execute(universe(103),
+            align_start=Mock(side_effect=RuntimeError('alignment failed')))
+        self.assertEqual(code, 1)
+        self.assertEqual(data['stage'], 'alignment')
+        self.assertEqual(data['eligible_count'], 103)
+        self.assertEqual(data['group_count'], 2)
+        self.assertTrue(data['universe_qualified'])
+        self.assertFalse(data['ws_started'])
+        mocks['collect_all'].assert_not_called()
+
+    def test_websocket_failure_reports_stage(self):
+        def collect(groups, boundary, report):
+            report.update(ws_passed=False, ws_coverage_pct=50.0, rollover_symbols=1)
+            return {}
+        code, data, mocks = self.execute(universe(2), collect_all=Mock(side_effect=collect))
+        self.assertEqual(code, 1)
+        self.assertEqual(data['stage'], 'websocket')
+        self.assertTrue(data['ws_started'])
+        self.assertFalse(data['rest_validation_started'])
+        self.assertEqual(data['ws_coverage_pct'], 50.0)
+        self.assertEqual(data['rollover_symbols'], 1)
+        mocks['validate_market'].assert_not_called()
+
+    def test_rest_failure_preserves_partial_validation(self):
+        def collect(groups, boundary, report):
+            report.update(ws_passed=True, ws_coverage_pct=100.0, rollover_symbols=2)
+            return {}
+        def validate(latest, eligible_symbols, boundary, report):
+            report['rest'] = {eligible_symbols[0]: {'status': 'ok'}}
+            raise RuntimeError('REST validation budget exceeded')
+        code, data, mocks = self.execute(universe(2), collect_all=Mock(side_effect=collect),
+                                         validate_market=Mock(side_effect=validate))
+        self.assertEqual(code, 1)
+        self.assertEqual(data['stage'], 'rest_validation')
+        self.assertTrue(data['ws_started'])
+        self.assertTrue(data['rest_validation_started'])
+        self.assertEqual(data['rsi_validated_count'], 1)
+        self.assertEqual(data['rsi_coverage_pct'], 50.0)
+        self.assertFalse(data['passed'])
+        mocks['recheck_universe'].assert_not_called()
+
+    def test_success_reports_complete_and_no_production(self):
+        def collect(groups, boundary, report):
+            report.update(ws_passed=True, ws_coverage_pct=100.0, rollover_symbols=2,
+                          rollover_observed=True)
+            return {}
+        def validate(latest, eligible_symbols, boundary, report):
+            report['rest'] = {x: {'status': 'ok'} for x in eligible_symbols}
+            return True
+        code, data, _ = self.execute(universe(2), collect_all=Mock(side_effect=collect),
+            validate_market=Mock(side_effect=validate), recheck_universe=Mock(return_value=True))
+        self.assertEqual(code, 0)
+        self.assertEqual(data['stage'], 'complete')
+        self.assertTrue(data['passed'])
+        self.assertTrue(data['rollover_passed'])
+        self.assertTrue(data['rest_validation_started'])
+        self.assertFalse(data['production_alerts'])
+        self.assertEqual(data['rsi_coverage_pct'], 100.0)
 
 
 if __name__ == '__main__':
