@@ -1,4 +1,4 @@
-# Alhakimi V1.3 — BingX RSI-6 VIP scanner
+# Alhakimi V1.4 — BingX RSI-6 VIP scanner
 
 Manual GitHub deployment; no automatic schedule is enabled. No order execution.
 
@@ -64,10 +64,45 @@ should not yet have a state file. This is not exactly-once delivery.
   jobs and can contain real runner handover gaps. No guarantee of 24/7 service.
 - No paid service or trading API keys are required.
 
+## Advanced logging and monitoring (V1.4)
+- `monitor.py` provides thread-safe progress counters and a heartbeat every
+  15 seconds during market scanning or pending delivery. Progress is also
+  logged every 25 completed contracts and at scan completion.
+- Logs include Yemen timestamps, scanned/remaining counts, successful and
+  failed scans, progress, estimated remaining time and LONG/SHORT counts.
+  Progress includes failed scans; coverage counts only successful scans.
+- Audit mode logs individual symbols and RSI-6 readings. Live monitoring
+  omits individual symbol names and RSI readings; aggregate counts remain
+  visible. This repository and its Actions logs/reports are public.
+- A warning is emitted after 60 seconds without scan progress, checked by
+  the heartbeat. It is diagnostic only and does not restart the scanner.
+- Market metrics include REST attempts, retries, rate-limit events and
+  bulk/incremental/full-history hits. REST request timing is summarized in
+  `report.json`, which also contains the final `monitor` snapshot.
+- Delivery counters report completed send attempts and edit outcomes;
+  queue and API timing metrics are available when actual samples exist.
+- Monitoring does not change RSI settings, zone re-entry rules, request
+  pacing or the separate Telegram worker. Python output is unbuffered
+  in the scanner workflow. Logging overhead must be measured on GitHub.
+
+## V1.3 live audit baseline
+| Metric | Cold history | Hour rollover | Same-hour warm cache |
+| --- | ---: | ---: | ---: |
+| Contracts scanned successfully | 545 | 545 | 545 |
+| Coverage | 100% | 100% | 100% |
+| Failed scans | 0 | 0 | 0 |
+| REST attempts | 551 | 559 | 4 |
+| Market scan seconds | 632.40 | 717.53 | 0.12 |
+
+These are V1.3 audit results, not V1.4 measurements. The third run used
+545 bulk price hits; its complete GitHub job took 18 seconds. Market scan
+seconds are not end-to-end monitoring latency. RSI parity with BingX,
+Telegram delivery, live zone persistence and continuity remain unverified.
+
 ## Local checks
-`python -m unittest -v` (30 tests), `python -m compileall -q .`.
+`python -m unittest -v` (42 tests, including 12 monitoring tests), `python -m compileall -q .`.
 `pip install -r requirements.txt` is needed only for `python ws_probe.py`.
-Tests use mocks; no claim of live BingX, Telegram or 24h success.
+Unit tests use mocks. V1.4 live audit and Telegram/24h validation remain pending.
 
 ## API references
 - https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-market/api-reference.md
