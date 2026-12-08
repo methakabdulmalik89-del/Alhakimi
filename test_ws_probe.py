@@ -1,4 +1,4 @@
-"""Offline regression tests for Alhakimi V1.5.5 WebSocket diagnostics."""
+"""Offline regression tests for Alhakimi V1.5.6.6 WebSocket diagnostics."""
 import gzip
 import json
 import unittest
@@ -300,7 +300,11 @@ class FiftySymbolTests(unittest.TestCase):
                            candle_frames=dict.fromkeys(self.symbols, 2),
                            valid_updates=dict.fromkeys(self.symbols, 1),
                            rsi6=dict.fromkeys(self.symbols, 50.0),
-                           rest={x:{'history_count':200} for x in self.symbols},
+                           rest={x:{'history_count':200, 'reference_hour':300*s.HOUR} for x in self.symbols},
+                           collection_start_ms=300*s.HOUR+10_000,
+                           collection_end_ms=300*s.HOUR+190_100,
+                           candle_frames_by_hour={str(300*s.HOUR):dict.fromkeys(self.symbols,2)},
+                           latest_candle_hours=dict.fromkeys(self.symbols,300*s.HOUR),
                            last_update_age_seconds=dict.fromkeys(self.symbols, 1),
                            connections=1, ping=2, pong=2, trade_frames=1,
                            same_hour=True, collection_seconds=180.1)
@@ -415,6 +419,117 @@ class HourBoundaryRecoveryTests(unittest.TestCase):
         self.assertTrue(all(c.kwargs['endTime']==self.anchor-1 for c in api.call_args_list))
         self.assertEqual(report['valid_updates'],dict.fromkeys(symbols,1))
         self.assertTrue(all(x['history_count']==200 for x in report['rest'].values()))
+
+
+class HourRolloverTests(unittest.TestCase):
+    def setUp(self):
+        self.symbols = w.SYMBOLS_10 + ('AAVE-USDT',) + tuple(f'EX{i:02d}-USDT' for i in range(39))
+        self.anchor = 300*s.HOUR
+        self.boundary = self.anchor+s.HOUR
+        self.report = w.fresh_report(180,self.symbols)
+        self.report['pilot'] = '50-symbol'
+        self.latest = {}
+        self.ws = Mock()
+        quiet = patch.object(w,'log'); quiet.start(); self.addCleanup(quiet.stop)
+
+    def frame(self, symbol, stamp, close='105', received=None, nested=False):
+        raw = {'code':0,'dataType':symbol+'@kline_1h','s':symbol,
+               'data':{'s':symbol,'K':{'t':stamp,'c':close}} if nested else [{'T':stamp,'c':close}]}
+        w.handle_frame(self.ws,gzip.compress(json.dumps(raw).encode()),self.report,{},self.latest,
+                       self.boundary+100 if received is None else received)
+
+    def complete_crossing(self):
+        for symbol in self.symbols:
+            for offset in (150_000, 100_000):
+                self.frame(symbol,self.anchor,received=self.boundary-offset)
+            for offset in (20_000, 30_000):
+                self.frame(symbol,self.boundary,received=self.boundary+offset)
+        self.report.update(collection_start_ms=self.boundary-150_000,
+                           collection_end_ms=self.boundary+30_100,
+                           same_hour=False,collection_seconds=180.1,
+                           connections=1,ping=3,pong=3,trade_frames=1,
+                           acknowledgements=dict.fromkeys([x+'@kline_1h' for x in self.symbols]+[w.TRADE],True),
+                           last_update_age_seconds=dict.fromkeys(self.symbols,.1))
+        closed=[{'time':self.boundary-i*s.HOUR,'close':str(100+i%9)} for i in range(199,0,-1)]
+        with patch.object(s,'bingx',return_value=closed) as api:
+            w.validate_rest(self.latest,self.report)
+        self.assertEqual(api.call_count,50)
+        self.assertTrue(all(c.kwargs['endTime']==self.boundary-1 for c in api.call_args_list))
+        self.assertEqual(self.report['valid_updates'],dict.fromkeys(self.symbols,1))
+        expected=s.validate_candles(closed+[{'time':self.boundary,'close':'105'}],0,self.boundary+30_000)[2]
+        self.assertTrue(all(abs(v-expected)<1e-12 for v in self.report['rsi6'].values()))
+
+    def test_observed_late_frames_are_diagnostics_only(self):
+        for symbol,delay in [('LINK-USDT',61),('AAVE-USDT',61),('BNB-USDT',88)]:
+            self.frame(symbol,self.anchor,received=self.boundary+delay)
+        self.assertEqual(self.report['late_previous_updates'],3)
+        self.assertEqual(self.report['invalid_updates'],0)
+        self.assertFalse(self.latest)
+        self.assertEqual(sum(self.report['candle_frames'].values()),0)
+
+    def test_late_old_frame_never_replaces_new_candle(self):
+        self.frame('BTC-USDT',self.boundary,'105',self.boundary+50)
+        self.frame('BTC-USDT',self.anchor,'999',self.boundary+61,nested=True)
+        self.assertEqual(self.latest['BTC-USDT'],({'time':self.boundary,'close':'105'},self.boundary+50))
+        self.assertEqual(self.report['late_previous_updates'],1)
+        self.assertEqual(self.report['candle_frames']['BTC-USDT'],1)
+
+    def test_grace_boundary_and_stale_future_malformed_rejected(self):
+        self.frame('BTC-USDT',self.anchor,received=self.boundary+w.ROLLOVER_GRACE_MS)
+        self.frame('BTC-USDT',self.anchor,received=self.boundary+w.ROLLOVER_GRACE_MS+1)
+        self.frame('BTC-USDT',self.anchor-s.HOUR)
+        self.frame('BTC-USDT',self.boundary+s.HOUR)
+        self.frame('BTC-USDT',self.anchor,close='NaN')
+        self.frame('BTC-USDT',self.anchor+1)
+        self.assertEqual(self.report['late_previous_updates'],1)
+        self.assertEqual(self.report['invalid_updates'],5)
+        self.assertFalse(self.latest)
+
+    def test_rollback_rejected(self):
+        self.frame('BTC-USDT',self.boundary,received=self.boundary+100)
+        self.frame('BTC-USDT',self.anchor,received=self.boundary-1)
+        self.assertEqual(self.report['invalid_updates'],1)
+        self.assertEqual(self.latest['BTC-USDT'][0]['time'],self.boundary)
+
+    def test_full_fifty_transition_and_rest_reference(self):
+        self.complete_crossing()
+        self.assertTrue(w.scale_gate(self.report))
+        self.assertTrue(self.report['rollover_observed'])
+        self.assertEqual(self.report['rollover_symbols'],50)
+
+    def test_missing_current_hour_stream_fails_even_with_full_rsi(self):
+        self.complete_crossing()
+        self.report['candle_frames_by_hour'][str(self.boundary)].pop(self.symbols[-1])
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertEqual(self.report['rollover_symbols'],49)
+
+    def test_old_reference_cannot_pass(self):
+        self.complete_crossing()
+        self.report['rest'][self.symbols[-1]]['reference_hour']=self.anchor
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['all_rsi_current_hour'])
+
+    def test_actual_invalid_frame_still_fails_gate(self):
+        self.complete_crossing()
+        self.report['invalid_updates']=1
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['no_errors'])
+
+    def test_same_hour_pass_is_not_rollover_evidence(self):
+        self.complete_crossing()
+        self.report['collection_start_ms']=self.boundary
+        self.report['same_hour']=True
+        self.report['candle_frames_by_hour'].pop(str(self.anchor))
+        self.assertTrue(w.scale_gate(self.report))
+        self.assertFalse(self.report['rollover_observed'])
+        self.assertEqual(self.report['rollover_symbols'],0)
+
+    def test_crossing_gate_rejects_missing_or_inconsistent_times(self):
+        self.complete_crossing()
+        self.report['same_hour']=True
+        self.assertFalse(w.scale_gate(self.report))
+        self.report.pop('collection_start_ms')
+        self.assertFalse(w.scale_gate(self.report))
 
 
 if __name__ == '__main__':
