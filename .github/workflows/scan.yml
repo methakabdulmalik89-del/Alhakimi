@@ -14,6 +14,7 @@ on:
           - ws_probe_10
           - ws_probe_50
           - ws_probe_100
+          - ws_probe_all
         default: audit
         required: true
 
@@ -26,11 +27,13 @@ concurrency:
 
 jobs:
   scan:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.mode != 'ws_probe_all'
     runs-on: ubuntu-latest
     timeout-minutes: 55
+
     env:
       PYTHONUNBUFFERED: "1"
+
     steps:
       - uses: actions/checkout@v5
 
@@ -109,3 +112,49 @@ jobs:
             report.json
             ws_report.json
           if-no-files-found: ignore
+
+  scan_full_market:
+    name: Full market WebSocket audit (read only)
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'ws_probe_all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    permissions:
+      contents: read
+
+    env:
+      PYTHONUNBUFFERED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -r requirements.txt
+
+      - name: Unit tests
+        run: |
+          python -m compileall -q .
+          python -m unittest -v
+          rm -f report.json ws_report.json continuity_report.json
+
+      - name: Full market WebSocket rollover (read only)
+        timeout-minutes: 170
+        run: |
+          python -u ws_market_probe.py
+
+      - name: Upload full market diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: alhakimi-full-market-report-${{ github.run_id }}
+          path: ws_report.json
+          if-no-files-found: warn
