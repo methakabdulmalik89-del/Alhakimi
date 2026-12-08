@@ -1,9 +1,10 @@
-"""V1.6.6.3: offline regressions for the full-market hybrid field audit.
+"""V1.6.6.6.2: offline regressions for the full-market hybrid field audit.
 
 Real store, recovery workers, RSI6, signal detector and reader logic; injected
 REST replies, WebSocket frames and wall clock. No external API or Telegram.
 The controlled rollover pauses all readers at recv() before advancing time,
 so a test cannot accidentally cross the boundary inside an observation.
+Also verifies checkpoint reuse, budget exhaustion and fail-closed recovery.
 """
 import json
 import tempfile
@@ -246,6 +247,145 @@ class MarketProbeTests(unittest.TestCase):
         self.assertIsNone(report['boundary_ms'])
         self.assertEqual(report['groups'][0]['acknowledged'], [])
         self.assertTrue(sock.closed)
+
+
+    def test_resume_same_hour_uses_confirmed_history_without_rest(self):
+        self.seed()
+        self.store = h.HistoryStore(self.store.path)
+        eligible, report = self.qualify(self.fetch)
+        self.assertEqual(eligible, SYMBOLS)
+        self.assertTrue(report['passed'])
+        self.assertEqual(self.calls, Counter())
+        self.assertEqual(report['logical_rest_requests'], 0)
+        self.assertEqual(report['requested_candles'], 0)
+        self.assertEqual(report['recovery_modes'], {'cache': 2})
+        self.assertEqual(report['eligible_count'], 2)
+        self.assertEqual(report['unchecked_count'], 0)
+        for symbol in SYMBOLS:
+            self.assertEqual(len(self.store.ready_rows(symbol, self.clock())), 199)
+
+    def test_resume_next_hour_requests_only_three_candles_per_symbol(self):
+        self.seed()
+        self.clock.value += h.HOUR
+        self.store = h.HistoryStore(self.store.path)
+        eligible, report = self.qualify(self.fetch)
+        self.assertEqual(eligible, SYMBOLS)
+        self.assertTrue(report['passed'])
+        self.assertEqual(self.calls, Counter({(x, 3): 1 for x in SYMBOLS}))
+        self.assertEqual(report['request_limits'], {'3': 2})
+        self.assertEqual(report['logical_rest_requests'], 2)
+        self.assertEqual(report['requested_candles'], 6)
+        self.assertEqual(report['recovery_modes'], {'incremental': 2})
+        for symbol in SYMBOLS:
+            self.assertEqual(self.store.ready_rows(symbol, self.clock())[-1]['time'], A)
+
+    def test_budget_expiration_preserves_progress_and_resumes_unchecked(self):
+        elapsed = [0.0]
+        def slow_fetch(symbol, limit):
+            result = self.fetch(symbol, limit)
+            elapsed[0] = 11.0
+            return result
+        report = {}
+        with patch.object(m, 'QUALIFY_SECONDS', 10), \
+             patch.object(m.time, 'monotonic', side_effect=lambda: elapsed[0]):
+            with self.assertRaisesRegex(TimeoutError, 'qualification budget exceeded'):
+                m.qualify(self.store, report, clock=self.clock, fetch=slow_fetch,
+                          discover=lambda: SYMBOLS, sleep=lambda _: None)
+        self.assertFalse(report['passed'])
+        self.assertTrue(report['budget_exhausted'])
+        self.assertEqual(report['checked_count'], 1)
+        self.assertEqual(report['eligible'], [SYMBOLS[0]])
+        self.assertEqual(report['unchecked'], [SYMBOLS[1]])
+        self.assertEqual(report['logical_rest_requests'], 1)
+        self.assertEqual(report['unresolved'], [])
+        self.store = h.HistoryStore(self.store.path)
+        eligible, resumed = self.qualify(self.fetch)
+        self.assertEqual(eligible, SYMBOLS)
+        self.assertTrue(resumed['passed'])
+        self.assertEqual(resumed['recovery_modes'], {'cache': 1, 'cold': 1})
+        self.assertEqual(resumed['logical_rest_requests'], 1)
+        self.assertEqual(self.calls, Counter({(x, 200): 1 for x in SYMBOLS}))
+
+    def test_corrupt_checkpoint_is_not_overwritten_or_classified_short(self):
+        self.seed()
+        with self.store._connection() as db:
+            db.execute('UPDATE history SET digest=? WHERE symbol=?', ('bad', SYMBOLS[0]))
+        _, report = self.qualify(self.fetch)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['eligible'], [SYMBOLS[1]])
+        self.assertEqual(report['unresolved'], [SYMBOLS[0]])
+        self.assertEqual(report['short_history'], [])
+        self.assertEqual(report['logical_rest_requests'], 0)
+        self.assertTrue(all('checksum mismatch' in x['error']
+                            for x in report['results'][SYMBOLS[0]]))
+        with self.assertRaisesRegex(h.HistoryError, 'checksum mismatch'):
+            self.store.load(SYMBOLS[0], self.clock())
+
+    def test_conflicting_incremental_checkpoint_remains_unresolved(self):
+        self.seed()
+        self.clock.value += h.HOUR
+        prior = self.store.load(SYMBOLS[0], self.clock())
+        def fetch(symbol, limit):
+            result = self.fetch(symbol, limit)
+            if symbol == SYMBOLS[0]:
+                result[0]['close'] = '999'
+            return result
+        _, report = self.qualify(fetch)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['unresolved'], [SYMBOLS[0]])
+        self.assertEqual(report['short_history'], [])
+        self.assertEqual(report['eligible'], [SYMBOLS[1]])
+        self.assertEqual(self.calls, Counter({(SYMBOLS[0], 3): 3, (SYMBOLS[1], 3): 1}))
+        self.assertEqual(self.store.load(SYMBOLS[0], self.clock()), prior)
+        self.assertTrue(all('confirmed history conflict' in x['error']
+                            for x in report['results'][SYMBOLS[0]]))
+
+    def test_short_history_exclusions_require_fresh_confirmation_on_resume(self):
+        def fetch(symbol, limit):
+            self.calls[(symbol, limit)] += 1
+            return rows(count=200 if symbol == SYMBOLS[0] else 10)
+        _, first = self.qualify(fetch)
+        self.assertTrue(first['passed'])
+        self.assertEqual(first['short_history'], [SYMBOLS[1]])
+        self.store = h.HistoryStore(self.store.path)
+        _, second = self.qualify(fetch)
+        self.assertTrue(second['passed'])
+        self.assertEqual(second['short_history'], [SYMBOLS[1]])
+        self.assertEqual(second['recovery_modes'], {'cache': 1})
+        self.assertEqual(second['logical_rest_requests'], 2)
+        self.assertEqual(self.calls, Counter({(SYMBOLS[0], 200): 1, (SYMBOLS[1], 200): 4}))
+
+    def test_warm_checkpoint_cannot_hide_universe_change(self):
+        self.seed()
+        inventories = iter((SYMBOLS, SYMBOLS + ('SOL-USDT',)))
+        eligible, report = self.qualify(self.fetch, discover=lambda: next(inventories))
+        self.assertEqual(eligible, SYMBOLS)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['logical_rest_requests'], 0)
+        self.assertEqual(report['recovery_modes'], {'cache': 2})
+        self.assertIn('SOL-USDT', report['active_at_end'])
+
+    def test_run_preserves_explicit_checkpoint_after_qualification_failure(self):
+        path = self.store.path.parent / 'hybrid_market_history.sqlite3'
+        report_path = path.parent / 'hybrid_market_report.json'
+        def interrupted(store, report):
+            store.save_rest(SYMBOLS[0], rows(), A+15_000, A+16_000)
+            report['passed'] = False
+            raise TimeoutError('qualification budget exceeded')
+        with patch.object(m, 'qualify', side_effect=interrupted), \
+             patch.object(m, 'collect') as collect:
+            self.assertFalse(m.run(report_path, history_db=path))
+            collect.assert_not_called()
+        self.assertTrue(path.is_file())
+        saved = h.HistoryStore(path)
+        self.assertEqual(len(saved.ready_rows(SYMBOLS[0], self.clock())), 199)
+        self.assertIsNone(saved.load(SYMBOLS[1], self.clock()))
+        report = json.loads(report_path.read_text(encoding='utf-8'))
+        self.assertFalse(report['passed'])
+        self.assertFalse(report['production_alerts'])
+        self.assertEqual(report['stage'], 'qualification')
+        self.assertTrue(report['history_checkpoint']['persistent'])
+        self.assertIn('qualification budget exceeded', report['error'])
 
 
 if __name__ == '__main__':
