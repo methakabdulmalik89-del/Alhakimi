@@ -1,7 +1,8 @@
-"""Offline regression tests for Alhakimi V1.5.6.6 WebSocket diagnostics."""
+"""Offline regression tests for Alhakimi V1.5.6.7 WebSocket diagnostics."""
 import gzip
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import scanner as s
@@ -442,11 +443,11 @@ class HourRolloverTests(unittest.TestCase):
         for symbol in self.symbols:
             for offset in (150_000, 100_000):
                 self.frame(symbol,self.anchor,received=self.boundary-offset)
-            for offset in (20_000, 30_000):
+            for offset in (170_000, 180_000):
                 self.frame(symbol,self.boundary,received=self.boundary+offset)
         self.report.update(collection_start_ms=self.boundary-150_000,
-                           collection_end_ms=self.boundary+30_100,
-                           same_hour=False,collection_seconds=180.1,
+                           collection_end_ms=self.boundary+180_100,
+                           same_hour=False,collection_seconds=330.1,
                            connections=1,ping=3,pong=3,trade_frames=1,
                            acknowledgements=dict.fromkeys([x+'@kline_1h' for x in self.symbols]+[w.TRADE],True),
                            last_update_age_seconds=dict.fromkeys(self.symbols,.1))
@@ -456,7 +457,7 @@ class HourRolloverTests(unittest.TestCase):
         self.assertEqual(api.call_count,50)
         self.assertTrue(all(c.kwargs['endTime']==self.boundary-1 for c in api.call_args_list))
         self.assertEqual(self.report['valid_updates'],dict.fromkeys(self.symbols,1))
-        expected=s.validate_candles(closed+[{'time':self.boundary,'close':'105'}],0,self.boundary+30_000)[2]
+        expected=s.validate_candles(closed+[{'time':self.boundary,'close':'105'}],0,self.boundary+180_000)[2]
         self.assertTrue(all(abs(v-expected)<1e-12 for v in self.report['rsi6'].values()))
 
     def test_observed_late_frames_are_diagnostics_only(self):
@@ -530,6 +531,131 @@ class HourRolloverTests(unittest.TestCase):
         self.assertFalse(w.scale_gate(self.report))
         self.report.pop('collection_start_ms')
         self.assertFalse(w.scale_gate(self.report))
+
+
+    def test_short_post_window_rejected_even_with_all_symbols(self):
+        self.complete_crossing()
+        self.report['collection_end_ms'] = self.boundary + 29_900
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['rollover_post_window_ok'])
+
+    def test_short_pre_window_rejected(self):
+        self.complete_crossing()
+        self.report['collection_start_ms'] = self.boundary - 90_000
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertFalse(self.report['scale_checks']['rollover_pre_window_ok'])
+
+    def test_missing_symbols_named_even_with_rsi(self):
+        self.complete_crossing()
+        self.report['candle_frames_by_hour'][str(self.boundary)][self.symbols[-1]] = 1
+        self.report['last_update_age_seconds'][self.symbols[-2]] = 31
+        self.assertFalse(w.scale_gate(self.report))
+        self.assertEqual(self.report['rollover_missing']['current_hour_missing'], [self.symbols[-1]])
+        self.assertEqual(self.report['rollover_missing']['current_hour_stale'], [self.symbols[-2]])
+
+
+class DynamicRolloverWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.symbols = w.SYMBOLS_10 + tuple(f'EX{i:02d}-USDT' for i in range(40))
+        self.boundary = 301*s.HOUR
+        self.start = self.boundary-150_000
+        self.report = w.fresh_report(180, self.symbols)
+        self.report['pilot'] = '50-symbol'
+        self.report['candle_frames_by_hour'][str(self.boundary-s.HOUR)] = dict.fromkeys(self.symbols, 2)
+        self.window = w.CollectionWindow(180,self.report,self.start,0)
+        self.latest = {}
+        quiet = patch.object(w,'log'); quiet.start(); self.addCleanup(quiet.stop)
+
+    def tick(self, offset):
+        return self.window.remaining(self.boundary+offset*1000,150+offset,self.latest)
+
+    def mark(self, symbols, offset):
+        counts = self.report['candle_frames_by_hour'].setdefault(str(self.boundary), {})
+        for x in symbols:
+            counts[x] = 2
+            self.latest[x] = ({'time':self.boundary,'close':'100'},self.boundary+offset*1000)
+
+    def test_same_hour_keeps_original_deadline(self):
+        window=w.CollectionWindow(180,self.report,self.boundary-900_000,0)
+        self.assertEqual(window.remaining(self.boundary-720_000,180,{}),0)
+        self.assertFalse(window.extended)
+
+    def test_four_delayed_symbols_extend_past_nominal_deadline(self):
+        self.mark(self.symbols[:46],30)
+        self.assertGreater(self.tick(30),0)
+        self.assertEqual(self.report['rollover_missing']['current_hour_missing'],list(self.symbols[46:]))
+        self.mark(self.symbols[:46],180)
+        self.assertGreater(self.tick(180),0)
+        self.mark(self.symbols,190)
+        self.assertEqual(self.tick(190),0)
+        self.assertEqual(self.report['rollover_stop_reason'],'coverage_complete')
+
+    def test_full_coverage_cannot_stop_before_minimum(self):
+        self.mark(self.symbols,170)
+        self.assertGreater(self.tick(170),0)
+        self.assertEqual(self.tick(180),0)
+
+    def test_stale_symbol_cannot_stop_early(self):
+        self.mark(self.symbols,130)
+        self.mark(self.symbols[:-1],180)
+        self.assertGreater(self.tick(180),0)
+        self.assertEqual(self.report['rollover_missing']['current_hour_stale'],[self.symbols[-1]])
+        self.mark(self.symbols[-1:],181)
+        self.assertEqual(self.tick(181),0)
+
+    def test_missing_symbol_at_cap_stops_without_fabrication(self):
+        self.mark(self.symbols[:-1],299)
+        self.assertGreater(self.tick(299),0)
+        self.assertEqual(self.tick(300),0)
+        self.assertEqual(self.report['rollover_stop_reason'],'post_window_cap')
+        self.assertEqual(self.report['rollover_missing']['current_hour_missing'],[self.symbols[-1]])
+        self.assertNotIn(self.symbols[-1],self.latest)
+
+    def test_real_collect_loop_keeps_connection_open_after_nominal_deadline(self):
+        # Fake socket and clock: no network, package installation or real sleep.
+        report=w.fresh_report(180,self.symbols)
+        report.update(pilot='50-symbol',collection_start_ms=self.start)
+        clock=[0.0]
+        timeout=[5.0]
+        class Timeout(Exception): pass
+        class SocketError(Exception): pass
+        ws=Mock()
+        ws.settimeout.side_effect=lambda x: timeout.__setitem__(0,x)
+        events=[]
+        def add(at, symbols, hour):
+            for i,x in enumerate(symbols):
+                raw=json.dumps({'code':0,'dataType':x+'@kline_1h','s':x,'data':[{'T':hour,'c':'100'}]})
+                events.append((at+i*.001,raw))
+        add(10,self.symbols,self.boundary-s.HOUR)
+        add(20,self.symbols,self.boundary-s.HOUR)
+        add(160,self.symbols[:46],self.boundary)
+        add(170,self.symbols[:46],self.boundary)
+        add(320,self.symbols[:46],self.boundary)
+        add(335,self.symbols[46:],self.boundary)
+        add(340,self.symbols[46:],self.boundary)
+        def recv():
+            limit=clock[0]+timeout[0]
+            if events and events[0][0]<=limit:
+                clock[0],raw=events.pop(0)
+                return raw
+            clock[0]=limit
+            raise Timeout()
+        ws.recv.side_effect=recv
+        fake=SimpleNamespace(create_connection=Mock(return_value=ws),
+                             WebSocketTimeoutException=Timeout,WebSocketException=SocketError)
+        with patch.dict('sys.modules',{'websocket':fake}), \
+             patch.object(w.time,'monotonic',side_effect=lambda:clock[0]), \
+             patch.object(w.time,'sleep',side_effect=lambda x:clock.__setitem__(0,clock[0]+x)), \
+             patch.object(s,'now_ms',side_effect=lambda:self.start+int(clock[0]*1000)):
+            latest=w.collect(180,report)
+        self.assertEqual(set(latest),set(self.symbols))
+        self.assertEqual(report['rollover_stop_reason'],'coverage_complete')
+        self.assertGreaterEqual(report['collection_seconds'],340)
+        self.assertLess(report['collection_seconds'],341)
+        self.assertEqual(report['connections'],1)
+        fake.create_connection.assert_called_once()
+        ws.close.assert_called_once()
+        self.assertEqual(report['invalid_updates'],0)
 
 
 if __name__ == '__main__':
