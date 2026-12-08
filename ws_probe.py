@@ -1,4 +1,4 @@
-"""V1.5.6.5 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.6.6 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import argparse
 import gzip
 import json
@@ -13,6 +13,7 @@ SYMBOLS = ('BTC-USDT', 'ETH-USDT')
 SYMBOLS_10 = SYMBOLS + ('SOL-USDT', 'XRP-USDT', 'BNB-USDT', 'DOGE-USDT',
                         'ADA-USDT', 'LINK-USDT', 'AVAX-USDT', 'DOT-USDT')
 TRADE = 'BTC-USDT@trade'  # independent transport control, never used for RSI
+ROLLOVER_GRACE_MS = 5000  # experimental receive-time allowance, not an exchange SLA
 
 
 
@@ -57,7 +58,7 @@ def decode(raw):
     return raw
 
 
-def candle_event(raw, current):
+def candle_event(raw, current, *, allow_previous=False):
     """Normalize both the documented nested and observed flat candle formats."""
     obj = json.loads(decode(raw))
     if not isinstance(obj, dict):
@@ -89,8 +90,11 @@ def candle_event(raw, current):
             (isinstance(stamp, str) and stamp.isascii() and stamp.isdigit())):
         raise ValueError('invalid candle timestamp type')
     t, price = int(stamp), str(k['c'])
+    current_hour = s.hour(current)
+    late_previous = (allow_previous and t == current_hour - s.HOUR and
+                     0 <= current - current_hour <= ROLLOVER_GRACE_MS)
     if (not isinstance(symbol, str) or not symbol or
-            channel != symbol+'@kline_1h' or t != s.hour(current)
+            channel != symbol+'@kline_1h' or (t != current_hour and not late_previous)
             or not math.isfinite(float(price)) or float(price) <= 0):
         raise ValueError('invalid current candle')
     return symbol, {'time': t, 'close': price}
@@ -104,6 +108,8 @@ def fresh_report(seconds, symbols=SYMBOLS):
                 gzip_frames=0, ping=0, pong=0, trade_frames=0,
                 subscription_errors=0, invalid_updates=0, unknown_frames=0,
                 receive_timeouts=0, samples={}, rest={}, rsi6={},
+                late_previous_updates=0, late_previous_by_symbol=dict.fromkeys(symbols, 0),
+                candle_frames_by_hour={}, latest_candle_hours={},
                 duration_target_seconds=seconds, production_alerts=False)
 
 
@@ -155,11 +161,26 @@ def handle_frame(ws, raw, report, requested, latest, current):
             sample(report, 'trade', text)
             return
         if channel in tuple(symbol+'@kline_1h' for symbol in report['candle_frames']):
-            result = candle_event(text, current)
+            fifty = report.get('pilot') == '50-symbol'
+            result = candle_event(text, current, allow_previous=fifty)
             if result is None:
                 raise ValueError('unexpected candle payload shape')
             symbol, row = result
+            if row['time'] != s.hour(current):
+                # Structurally valid previous-hour frames are diagnostics only.
+                # REST supplies the authoritative closed candle; never overwrite live state.
+                report['late_previous_updates'] += 1
+                report['late_previous_by_symbol'][symbol] += 1
+                sample(report, 'late_previous', text)
+                return
+            prior = latest.get(symbol)
+            if prior is not None and (row['time'] < prior[0]['time'] or current < prior[1]):
+                raise ValueError('nonmonotonic candle observation')
             report['candle_frames'][symbol] += 1
+            if fifty:
+                counts = report['candle_frames_by_hour'].setdefault(str(row['time']), {})
+                counts[symbol] = counts.get(symbol, 0) + 1
+                report['latest_candle_hours'][symbol] = row['time']
             latest[symbol] = (row, current)
             sample(report, 'candle_'+symbol, text)
             return
@@ -204,7 +225,8 @@ def collect(seconds, report):
                 if time.monotonic() >= next_progress:
                     log(f"PROGRESS frames={report['frames']} candles={report['candle_frames']} "
                         f"trades={report['trade_frames']} ping={report['ping']} "
-                        f"acks={len(report['acknowledgements'])} invalid={report['invalid_updates']}")
+                        f"acks={len(report['acknowledgements'])} invalid={report['invalid_updates']} "
+                        f"late_previous={report['late_previous_updates']}")
                     next_progress = time.monotonic()+10
         except (OSError, websocket.WebSocketException) as exc:
             key = 'connection_errors' if ws is None else 'disconnects'
@@ -279,6 +301,42 @@ def validate_rest(latest, report):
             log(f'REST/RSI FAILED {symbol}: {type(exc).__name__}: {exc}')
 
 
+def hour_transition_checks(report, symbols):
+    """Require real current-hour observations and anchored REST for every symbol.
+
+    A same-hour session can pass, but cannot certify a rollover. A crossing
+    session must have streaming evidence in both hours and current-hour RSI.
+    """
+    start = report.get('collection_start_ms')
+    end = report.get('collection_end_ms')
+    valid_times = type(start) is int and type(end) is int and 0 <= start <= end
+    first = s.hour(start) if valid_times else None
+    last = s.hour(end) if valid_times else None
+    expected_hours = ([first] if first == last else [first, last]) if valid_times else []
+    span_ok = valid_times and last-first in (0, s.HOUR)
+    by_hour = report.get('candle_frames_by_hour', {})
+    current_hours = report.get('latest_candle_hours', {})
+    # Two genuine updates per symbol per observed hour; late frames do not count.
+    hour_streaming = span_ok and set(by_hour) == {str(h) for h in expected_hours} and all(
+        all(by_hour.get(str(h), {}).get(x, 0) >= 2 for x in symbols)
+        for h in expected_hours)
+    current_coverage = span_ok and all(current_hours.get(x) == last for x in symbols)
+    reference_coverage = span_ok and all(
+        report['rest'].get(x, {}).get('reference_hour') == last for x in symbols)
+    # Cross-check wall time against the reported same_hour classification.
+    consistent = span_ok and report.get('same_hour') is (first == last)
+    report['rollover_observed'] = bool(span_ok and first != last)
+    report['rollover_symbols'] = sum(
+        by_hour.get(str(first), {}).get(x, 0) >= 2 and
+        by_hour.get(str(last), {}).get(x, 0) >= 2 and
+        current_hours.get(x) == last for x in symbols
+    ) if report['rollover_observed'] else 0
+    return {'hour_span_ok': bool(consistent),
+            'per_hour_streaming': bool(hour_streaming),
+            'all_symbols_current_hour': bool(current_coverage),
+            'all_rsi_current_hour': bool(reference_coverage)}
+
+
 def scale_gate(report):
     """Strict coverage, freshness and transport gates for 10 or 50 symbols."""
     fifty = report.get('pilot') == '50-symbol'
@@ -294,12 +352,14 @@ def scale_gate(report):
         'heartbeat_ok': report['ping'] > 0 and report['ping'] == report['pong'],
         'trade_control_ok': report['trade_frames'] > 0,
         'single_connection': report['connections'] == 1,
-        'same_hour': report.get('same_hour') is True,
         'duration_ok': report.get('collection_seconds', 0) >= report['duration_target_seconds'],
         'no_errors': not any(report.get(k) for k in ('invalid_updates','subscription_errors',
             'disconnects','connection_errors','fatal')),
     }
+    if not fifty:
+        checks['same_hour'] = report.get('same_hour') is True
     if fifty:
+        checks.update(hour_transition_checks(report, symbols))
         checks['expected_symbol_set'] = (len(symbols) == 50 and
             set(SYMBOLS_10) <= set(symbols) and set(report['valid_updates']) == set(symbols))
         checks['full_history'] = all(report['rest'].get(x, {}).get('history_count') == 200 for x in symbols)
@@ -324,11 +384,19 @@ def run(seconds=60, symbols=SYMBOLS):
         latest = collect(seconds, report)
         if multi:
             end_wall = s.now_ms()
+            report['collection_start_ms'] = start_wall
+            report['collection_end_ms'] = end_wall
+            log(f'COLLECTION END start_ms={start_wall} end_ms={end_wall} '
+                f'late_previous={report["late_previous_updates"]}')
             report['collection_seconds'] = time.monotonic()-start_mono
             report['same_hour'] = s.hour(start_wall) == s.hour(end_wall)
             report['last_update_age_seconds'] = {
                 symbol: (end_wall-observed)/1000 for symbol, (_, observed) in latest.items()}
+        report['rest_start_ms'] = s.now_ms()
+        log(f"REST START ms={report['rest_start_ms']}")
         validate_rest(latest, report)
+        report['rest_end_ms'] = s.now_ms()
+        log(f"REST END ms={report['rest_end_ms']}")
     except Exception as exc:
         report['fatal'] = f'{type(exc).__name__}: {exc}'[:500]
         log('FATAL '+report['fatal'])
@@ -337,6 +405,11 @@ def run(seconds=60, symbols=SYMBOLS):
         report['passed'] = scale_gate(report) if multi else bool(
             all(report['valid_updates'].values()) and not any(report.get(k) for k in
             ('invalid_updates','subscription_errors','disconnects','connection_errors','fatal')))
+        if fifty:
+            report['rollover_passed'] = bool(report.get('rollover_observed') and report['passed'])
+            log(f"ROLLOVER observed={report.get('rollover_observed')} "
+                f"symbols={report.get('rollover_symbols')}/{len(symbols)} "
+                f"passed={report['rollover_passed']}")
         if multi:
             report['ws_coverage_pct'] = 100 * sum(n > 0 for n in report['candle_frames'].values()) / len(symbols)
             report['rsi_coverage_pct'] = 100 * sum(n == 1 for n in report['valid_updates'].values()) / len(symbols)
