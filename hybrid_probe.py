@@ -1,8 +1,9 @@
-"""V1.6.3.3: read-only 10-symbol hybrid cold/warm field probe.
+"""V1.6.5.3: read-only hybrid cold/warm probe with live signal observation.
 
 Runs two independent WS/engine sessions in the same hour using one temporary
 SQLite database. No production cache, orders, Telegram or alert state access.
 The cold session must bootstrap 200 rows/symbol; warm restart must use no REST.
+Each session has its own in-memory signal detector; no durable zone state.
 Rollover and cross-runner persistence are separate acceptance tests.
 """
 import argparse
@@ -18,10 +19,11 @@ from pathlib import Path
 import candle_history as h
 import history_recovery as recovery
 import hybrid_engine as hybrid
+from hybrid_signals import HybridSignals
 import scanner as s
 import ws_probe as w
 
-VERSION = 'V1.6.3.3'
+VERSION = 'V1.6.5.3'
 SYMBOLS = tuple(w.SYMBOLS_10)
 REPORT = Path('hybrid_report.json')
 COLD_SECONDS = 180
@@ -29,6 +31,7 @@ WARM_SECONDS = 90
 MIN_SESSION_SECONDS = 20
 MIN_START_REMAINING_SECONDS = 420
 MIN_EVALUATIONS = 2
+MAX_RECORDED_SIGNALS = 256
 
 
 def log(message):
@@ -115,6 +118,9 @@ def run_session(store, anchor, phase, report, *, symbols=SYMBOLS,
     audit = FetchAudit(fetch)
     before = transport_counts()
     engine = None
+    detector = HybridSignals(symbols, clock=clock)
+    signal_events = []
+    dropped_signal_events = 0
     ws = None
     start = time.monotonic()
     deadline = start + budget
@@ -191,7 +197,15 @@ def run_session(store, anchor, phase, report, *, symbols=SYMBOLS,
                 if row['time'] != anchor:
                     report['late_previous'] += 1
                     continue
-                engine.observe(symbol, row, received)
+                sample = engine.observe(symbol, row, received)
+                # Consume every sample in socket order, never poll snapshots
+                # for zone transitions. No REST, disk, or Telegram here.
+                signal_event = detector.observe(sample)
+                if signal_event is not None:
+                    if len(signal_events) < MAX_RECORDED_SIGNALS:
+                        signal_events.append(vars(signal_event).copy())
+                    else:
+                        dropped_signal_events += 1
             except (ValueError, TypeError, KeyError, OverflowError, UnicodeError,
                     OSError, EOFError) as exc:
                 report['invalid_frames'] += 1
@@ -203,6 +217,8 @@ def run_session(store, anchor, phase, report, *, symbols=SYMBOLS,
         deltas = reference_check(store, snapshot, symbols)
         report['replay_deltas'] = deltas
         report['max_replay_delta'] = max(deltas.values())
+        signal_state = detector.snapshot()
+        counts = signal_state['counts']
         report['checks'] = {
             'all_acknowledged': acknowledged == topics,
             'all_history_ready': set(snapshot['ready']) == set(symbols),
@@ -212,6 +228,19 @@ def run_session(store, anchor, phase, report, *, symbols=SYMBOLS,
             'heartbeat_balanced': report['ping'] == report['pong'],
             'no_invalid_frames': report['invalid_frames'] == report['subscription_errors'] == 0,
             'exact_replay': len(deltas) == len(symbols) and max(deltas.values()) <= 1e-12,
+            'all_samples_checked': counts['accepted'] == sum(snapshot['evaluated'].values())
+                and counts['invalid'] == 0 and set(signal_state['last_seen_ms']) == set(symbols),
+            'signal_counts_consistent': counts['entries'] == counts['long_entries'] + counts['short_entries']
+                == sum(signal_state['entries_by_symbol'].values())
+                == len(signal_events) + dropped_signal_events,
+            'signal_zones_match_latest': all(signal_state['zones'][x] == s.signal(snapshot['fresh_rsi'][x]['rsi6'])
+                                             for x in symbols),
+            'signal_events_valid': all(e['sequence'] == i and e['symbol'] in symbols
+                and e['anchor'] == anchor and e['candle_count'] == h.WINDOW_COUNT
+                and e['direction'] == s.signal(e['rsi6'])
+                and e['direction'] in ('LONG', 'SHORT')
+                and 0 <= e['detection_delay_ms'] == e['detected_ms'] - e['observed_ms'] <= hybrid.FRESH_MS
+                for i, e in enumerate(signal_events, 1)),
         }
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'[:500]
@@ -233,6 +262,10 @@ def run_session(store, anchor, phase, report, *, symbols=SYMBOLS,
             except Exception as exc:
                 report['engine_close_error'] = type(exc).__name__
         report['snapshot'] = snapshot
+        report['signals'] = detector.snapshot()
+        report['signal_events'] = signal_events
+        report['signal_events_omitted'] = dropped_signal_events
+        report['signal_state_scope'] = 'independent in-memory state per session'
         report['acknowledgements'] = sorted(acknowledged)
         report['logical_requests'] = audit.records()
         after = transport_counts()
@@ -252,13 +285,18 @@ def run_session(store, anchor, phase, report, *, symbols=SYMBOLS,
     report['rsi_coverage_pct'] = 100 * len((snapshot or {}).get('fresh_rsi', {})) / len(symbols)
     log(f'{phase.upper()} FINAL passed={report["passed"]} '
         f'rsi={report["rsi_coverage_pct"]:.2f}% logical_rest={sum(calls.values())}')
+    counts = report['signals']['counts']
+    log(f'{phase.upper()} SIGNALS accepted={counts["accepted"]} '
+        f'long={counts["long_entries"]} short={counts["short_entries"]} '
+        f'duplicates={counts["duplicates"]} invalid={counts["invalid"]} '
+        f'max_delay_ms={report["signals"]["detection_delay_max_ms"]}')
     return report['passed']
 
 
 def run(report_path=REPORT):
     report = {'version': VERSION, 'passed': False, 'production_alerts': False,
               'symbols': list(SYMBOLS), 'cold': {}, 'warm': {},
-              'scope': 'same-hour 10-symbol cold and warm restart; temporary database'}
+              'scope': 'same-hour 10-symbol cold and warm restart; temporary database; live signal audit'}
     try:
         now = recovery.now_ms()
         anchor = h.hour(now)
@@ -276,6 +314,12 @@ def run(report_path=REPORT):
                 raise RuntimeError('warm session failed')
             report['database_bytes'] = path.stat().st_size
             report['passed'] = True
+            # A quiet market is a valid pipeline test, not proof of both signals.
+            counts = [report[phase]['signals']['counts'] for phase in ('cold', 'warm')]
+            report['observed_live_entries'] = {
+                direction: sum(c[direction.lower() + '_entries'] for c in counts)
+                for direction in ('LONG', 'SHORT')}
+            report['both_live_directions_observed'] = all(report['observed_live_entries'].values())
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'[:500]
         log(f'FAILED {report["error"]}')
