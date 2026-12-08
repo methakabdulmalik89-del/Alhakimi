@@ -1,4 +1,4 @@
-"""V1.5.5 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
+"""V1.5.6 read-only WebSocket diagnostics. No Telegram, orders or state changes."""
 import argparse
 import gzip
 import json
@@ -14,6 +14,36 @@ SYMBOLS_10 = SYMBOLS + ('SOL-USDT', 'XRP-USDT', 'BNB-USDT', 'DOGE-USDT',
                         'ADA-USDT', 'LINK-USDT', 'AVAX-USDT', 'DOT-USDT')
 TRADE = 'BTC-USDT@trade'  # independent transport control, never used for RSI
 
+
+
+def select_symbols_50():
+    """Keep the proven ten; add 40 active crypto contracts by quote volume."""
+    contracts = s.bingx('/openApi/swap/v2/quote/contracts')
+    tradfi = s.bingx('/openApi/swap/v1/quote/tradingSchedule')
+    tickers = s.bingx('/openApi/swap/v2/quote/ticker')
+    if not all(isinstance(x, list) for x in (contracts, tradfi, tickers)):
+        raise ValueError('invalid market lists')
+    exclude = {r['symbol'] for r in tradfi}
+    active = {r['symbol'] for r in contracts if str(r.get('status')) == '1'
+              and r.get('currency') == 'USDT' and r['symbol'].endswith('-USDT')
+              and r['symbol'] not in exclude}
+    if not set(SYMBOLS_10) <= active:
+        raise ValueError('previous pilot contracts are not all active')
+    volumes = {}
+    for row in tickers:
+        symbol = row['symbol']
+        if symbol not in active or symbol in SYMBOLS_10:
+            continue
+        try:
+            volume = float(row.get('quoteVolume'))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if math.isfinite(volume) and volume > 0:
+            volumes[symbol] = volume
+    candidates = sorted(volumes, key=lambda x: (-volumes[x], x))
+    if len(candidates) < 40:
+        raise ValueError('fewer than 40 eligible additional contracts')
+    return SYMBOLS_10 + tuple(candidates[:40])
 
 def log(message):
     print(f'{s.stamp(time.time())} WS {message}', flush=True)
@@ -159,6 +189,8 @@ def collect(seconds, report):
                 ws.send(json.dumps({'id':req_id,'reqType':'sub','dataType':topic}))
                 report['subscriptions'][topic] = report['subscriptions'].get(topic, 0)+1
                 log('SUBMITTED '+topic+' id='+req_id)
+                if len(topics) == 51:
+                    time.sleep(0.05)  # experimental pacing, not a documented limit
             while time.monotonic() < deadline:
                 ws.settimeout(min(5,max(.1,deadline-time.monotonic())))
                 try:
@@ -202,6 +234,8 @@ def validate_rest(latest, report):
             # Keep only candles strictly before the observed hour, not future data.
             history = sorted((r for r in rows if int(r['time']) < row['time']), key=lambda r:int(r['time']))[-199:]
             _, _, value, count = s.validate_candles(history+[row], 0, observed)
+            if report.get('pilot') == '50-symbol' and count != 200:
+                raise ValueError(f'50-symbol pilot requires 200 candles, got {count}')
             report['rest'][symbol] = {'status':'ok','history_count':count}
             report['rsi6'][symbol] = value
             report['valid_updates'][symbol] = 1  # one latest observation validated per symbol
@@ -212,8 +246,9 @@ def validate_rest(latest, report):
 
 
 def scale_gate(report):
-    """Stricter ten-symbol pilot: transport, freshness and RSI coverage."""
-    symbols = SYMBOLS_10
+    """Strict coverage, freshness and transport gates for 10 or 50 symbols."""
+    fifty = report.get('pilot') == '50-symbol'
+    symbols = tuple(report['candle_frames']) if fifty else SYMBOLS_10
     topics = [symbol+'@kline_1h' for symbol in symbols]+[TRADE]
     checks = {
         'all_acknowledged': all(report['acknowledgements'].get(t) is True for t in topics),
@@ -230,18 +265,24 @@ def scale_gate(report):
         'no_errors': not any(report.get(k) for k in ('invalid_updates','subscription_errors',
             'disconnects','connection_errors','fatal')),
     }
+    if fifty:
+        checks['expected_symbol_set'] = (len(symbols) == 50 and
+            set(SYMBOLS_10) <= set(symbols) and set(report['valid_updates']) == set(symbols))
+        checks['full_history'] = all(report['rest'].get(x, {}).get('history_count') == 200 for x in symbols)
     report['scale_checks'] = checks
     return all(checks.values())
 
 
 def run(seconds=60, symbols=SYMBOLS):
-    if tuple(symbols) not in (SYMBOLS, SYMBOLS_10):
+    symbols = tuple(symbols)
+    fifty = len(symbols) == 50 and len(set(symbols)) == 50 and symbols[:10] == SYMBOLS_10
+    if symbols not in (SYMBOLS, SYMBOLS_10) and not fifty:
         raise ValueError('unsupported pilot symbol set')
-    multi = tuple(symbols) == SYMBOLS_10
+    multi = symbols != SYMBOLS
     report = fresh_report(seconds, symbols)
     latest = {}
     if multi:
-        report.update(pilot='10-symbol', last_update_age_seconds={}, same_hour=False,
+        report.update(pilot=f'{len(symbols)}-symbol', last_update_age_seconds={}, same_hour=False,
                       collection_seconds=0, scale_checks={})
     try:
         log(f'DIAGNOSTIC START; symbols={len(symbols)}; WebSocket first, REST validation second')
@@ -272,6 +313,18 @@ def run(seconds=60, symbols=SYMBOLS):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--symbols', type=int, choices=(2, 10), default=2)
+    parser.add_argument('--symbols', type=int, choices=(2, 10, 50), default=2)
     args = parser.parse_args()
+    if args.symbols == 50:
+        try:
+            symbols = select_symbols_50()
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError) as exc:
+            report = {'pilot':'50-symbol', 'passed':False, 'production_alerts':False,
+                      'selection_error':f'{type(exc).__name__}: {exc}'[:500],
+                      'rest_metrics':s.summarize_metrics()}
+            Path('ws_report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+            print(json.dumps(report, indent=2), flush=True)
+            raise SystemExit(1)
+        log('SELECTED '+','.join(symbols))
+        raise SystemExit(run(180, symbols))
     raise SystemExit(run(120, SYMBOLS_10) if args.symbols == 10 else run())
