@@ -1,4 +1,4 @@
-"""V1.5.8.2: read-only synchronized full-market WebSocket rollover audit."""
+"""V1.5.8.5.2: read-only synchronized full-market WebSocket rollover audit."""
 import json
 import math
 import threading
@@ -11,7 +11,7 @@ import scanner as s
 import ws_probe as w
 import ws_universe as u
 
-VERSION = 'V1.5.8.2'
+VERSION = 'V1.5.8.5.2'
 START_BEFORE = 155
 MIN_PRE = 120
 MIN_POST = 180
@@ -301,21 +301,37 @@ def recheck_universe(universe, boundary, report):
 def run():
     report = {'version': VERSION, 'production_alerts': False,
               'passed': False, 'rollover_passed': False,
-              'ws_passed': False, 'rsi_coverage_pct': 0.0,
-              'start_ms': s.now_ms()}
+              'ws_passed': False, 'ws_coverage_pct': 0.0,
+              'rsi_coverage_pct': 0.0, 'rollover_observed': False,
+              'rollover_symbols': 0, 'universe_qualified': False,
+              'active_count': 0, 'eligible_count': 0,
+              'short_history_count': 0, 'unresolved_count': 0,
+              'unchecked_count': 0, 'group_count': 0,
+              'ws_started': False, 'rest_validation_started': False,
+              'stage': 'qualification', 'start_ms': s.now_ms()}
     try:
         universe = u.qualify_universe()
         report['universe'] = universe
+        # Preserve actual qualification counts even if the strict gate rejects
+        # this inventory. These counts do not imply WebSocket coverage.
+        for key in ('active', 'eligible', 'short_history', 'unresolved', 'unchecked'):
+            report[key + '_count'] = len(universe[key])
         groups = require_universe(universe)
         eligible = universe['eligible']
-        report['eligible_count'] = len(eligible)
+        report['universe_qualified'] = True
         report['group_count'] = len(groups)
         log(f'QUALIFIED {len(eligible)} contracts in {len(groups)} groups')
+        report['stage'] = 'alignment'
         boundary = align_start()
+        report['stage'] = 'websocket'
+        report['ws_started'] = True
         latest = collect_all(groups, boundary, report)
         if not report['ws_passed']:
             raise RuntimeError('full-market WebSocket coverage gate failed')
+        report['stage'] = 'rest_validation'
+        report['rest_validation_started'] = True
         rest_ok = validate_market(latest, eligible, boundary, report)
+        report['stage'] = 'universe_recheck'
         universe_ok = recheck_universe(universe, boundary, report)
         report['checks'] = {'universe_qualified': True,
                             'websocket_passed': report['ws_passed'],
@@ -323,6 +339,7 @@ def run():
                             'universe_recheck_passed': universe_ok}
         report['passed'] = all(report['checks'].values())
         report['rollover_passed'] = report['passed']
+        report['stage'] = 'complete'
     except Exception as exc:
         report['fatal'] = f'{type(exc).__name__}: {exc}'[:500]
         log('FATAL ' + report['fatal'])
@@ -334,7 +351,12 @@ def run():
         report['end_ms'] = s.now_ms()
         report['rest_metrics'] = s.summarize_metrics()
         REPORT.write_text(json.dumps(report, indent=2, allow_nan=False), encoding='utf-8')
-        log(f'FINAL eligible={count} ws={report.get("ws_coverage_pct", 0):.2f}% '
+        log(f'FINAL active={report["active_count"]} eligible={count} '
+            f'short={report["short_history_count"]} '
+            f'unresolved={report["unresolved_count"]} '
+            f'unchecked={report["unchecked_count"]} '
+            f'stage={report["stage"]} ws_started={report["ws_started"]} '
+            f'ws={report["ws_coverage_pct"]:.2f}% '
             f'rsi={report["rsi_coverage_pct"]:.2f}% '
             f'rollover={report.get("rollover_symbols", 0)}/{count} '
             f'passed={report["passed"]}')
