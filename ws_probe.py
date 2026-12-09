@@ -1,5 +1,6 @@
-"""V1.5.7.5 read-only WebSocket diagnostics.
-Strict 100-symbol history preflight and rollover.
+"""V1.6.6.7.5-B: strict WebSocket candle identity and exact close parsing.
+Preserves read-only pilots and their rollover gates.
+WS closes are observations only; no field here proves finality.
 No Telegram, orders or production state changes.
 """
 
@@ -10,6 +11,8 @@ import math
 import time
 import uuid
 from pathlib import Path
+from decimal import Decimal, InvalidOperation
+import candle_history as history
 import scanner as s
 
 
@@ -496,97 +499,78 @@ def decode(raw):
     return raw
 
 
-def candle_event(
-    raw,
-    current,
-    *,
-    allow_previous=False,
-):
-    """Normalize nested and flat candle formats."""
+def _unique_json_object(pairs):
+    """Reject ambiguous duplicate keys rather than choosing the last value."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError('duplicate JSON field')
+        obj[key] = value
+    return obj
 
-    obj = json.loads(decode(raw))
 
+def _exact_json_number(value):
+    # Bound conversion of malformed or excessive numeric input.
+    if len(value) > 128:
+        raise ValueError('JSON decimal too long')
+    try:
+        return Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError('invalid JSON decimal') from exc
+
+
+def _reject_json_constant(value):
+    raise ValueError('non-finite JSON constant')
+
+
+def candle_event(raw, current, *, allow_previous=False):
+    """Normalize a 1h observation, never certify a closed candle.
+
+    Preserve the exact decimal text of close prices, including unquoted JSON
+    numbers, before the engine performs its existing Wilder RSI6 calculation.
+    Validate identity at every supplied symbol level. The previous-hour grace
+    window is diagnostic only; callers must not feed those frames to live RSI.
+    Unknown fields (including possible close flags) confer no finality.
+    Return the existing (symbol, {'time': ..., 'close': ...}) API unchanged.
+    """
+    current = history._timestamp(current)
+    obj = json.loads(decode(raw), parse_float=_exact_json_number,
+                     parse_constant=_reject_json_constant,
+                     object_pairs_hook=_unique_json_object)
     if not isinstance(obj, dict):
         raise ValueError('expected JSON object')
-
     if str(obj.get('code', 0)) != '0':
         raise ValueError('subscription error')
-
     channel = obj.get('dataType', '')
     data = obj.get('data')
-
-    if (
-        not isinstance(channel, str)
-        or not channel.endswith('@kline_1h')
-    ):
+    if not isinstance(channel, str) or not channel.endswith('@kline_1h'):
         return None
-
-    if (
-        isinstance(data, dict)
-        and isinstance(data.get('K'), dict)
-    ):
-
-        symbol = data['s']
-
-        if obj.get('s', symbol) != symbol:
-            raise ValueError('conflicting candle symbols')
-
+    if isinstance(data, dict) and isinstance(data.get('K'), dict):
+        symbol = history._symbol(data['s'])
         k = data['K']
         stamp = k['t']
-
-    elif (
-        isinstance(data, list)
-        and len(data) == 1
-        and isinstance(data[0], dict)
-    ):
-
-        symbol = obj['s']
+    elif (isinstance(data, list) and len(data) == 1
+          and isinstance(data[0], dict)):
+        symbol = history._symbol(obj['s'])
         k = data[0]
-
-        if k.get('s', symbol) != symbol:
-            raise ValueError('conflicting candle symbols')
-
         stamp = k['T']
-
     else:
         return None
-
-    if isinstance(stamp, bool) or not (
-        isinstance(stamp, int)
-        or (
-            isinstance(stamp, str)
-            and stamp.isascii()
-            and stamp.isdigit()
-        )
-    ):
-        raise ValueError('invalid candle timestamp type')
-
-    t = int(stamp)
+    if (channel != symbol + '@kline_1h'
+            or obj.get('s', symbol) != symbol
+            or k.get('s', symbol) != symbol):
+        raise ValueError('conflicting candle symbols')
+    t = history._timestamp(stamp)
+    # Validate exact price with the same rules as confirmed history. Keep the
+    # original representation for compatibility; no binary-float round trip.
+    history._price(k['c'])
     price = str(k['c'])
-
-    current_hour = s.hour(current)
-
-    late_previous = (
-        allow_previous
-        and t == current_hour - s.HOUR
-        and 0 <= current - current_hour
-        <= ROLLOVER_GRACE_MS
-    )
-
-    if (
-        not isinstance(symbol, str)
-        or not symbol
-        or channel != symbol + '@kline_1h'
-        or (t != current_hour and not late_previous)
-        or not math.isfinite(float(price))
-        or float(price) <= 0
-    ):
+    current_hour = history.hour(current)
+    late_previous = (allow_previous and t == current_hour - s.HOUR
+                     and 0 <= current - current_hour <= ROLLOVER_GRACE_MS)
+    if t != current_hour and not late_previous:
         raise ValueError('invalid current candle')
-
-    return symbol, {
-        'time': t,
-        'close': price,
-    }
+    return symbol, {'time': t, 'close': price}
 
 
 def fresh_report(seconds, symbols=SYMBOLS):
