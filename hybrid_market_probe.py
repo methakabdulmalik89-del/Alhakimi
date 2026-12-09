@@ -1,7 +1,9 @@
-"""V1.6.6.6.1: read-only simultaneous full-market hybrid rollover audit.
+"""V1.6.6.7.5: independent full-market recovery and rollover audit.
 
-Qualifies and seeds a diagnostic SQLite store (optionally resumable), then keeps all eligible groups
-connected across an hour change. REST recovery is independent of WS readers.
+Qualifies a diagnostic universe, then keeps all eligible groups connected.
+A validated recent checkpoint can establish historical eligibility, not current
+readiness. Confirm current history only in the collection engine. WS candidates
+remain untrusted until REST verification. Delayed samples are audit-only.
 No Telegram, orders, production cache or production zone state. Actual signal
 entries are reported separately from technical coverage; no synthetic prices.
 """
@@ -9,6 +11,7 @@ import argparse
 from collections import Counter
 from contextlib import ExitStack
 import json
+import os
 import tempfile
 import threading
 import time
@@ -24,7 +27,7 @@ import scanner as s
 import ws_probe as w
 import ws_universe as u
 
-VERSION = 'V1.6.6.6.1'
+VERSION = 'V1.6.6.7.5'
 REPORT = Path('hybrid_market_report.json')
 QUALIFY_SECONDS = 3600
 COLLECT_SECONDS = 8400
@@ -32,6 +35,10 @@ POST_SECONDS = 3000
 MIN_PRE_MS = 120_000
 MIN_POST_MS = 180_000
 MAX_SIGNALS = 256
+MAX_EVIDENCE_BYTES = 32 * 1024 * 1024
+CONTINUITY_TARGET_MS = 5_000
+DELAYED_BATCH = 1024
+COLLECTION_REST_WAIT = 90.0
 
 
 def log(message):
@@ -39,21 +46,27 @@ def log(message):
 
 
 def qualify(store, report, *, clock=recovery.now_ms, fetch=recovery.bingx_fetch,
-            discover=u.discover_active, sleep=time.sleep):
+            discover=u.discover_active, sleep=time.sleep, reuse_stale=None):
     """Reuse only validated closed history; never resume exclusion decisions.
 
     The SQLite store commits each successful symbol independently. A subsequent
     run takes a new universe snapshot, revalidates every cached entry and fills
-    gaps via the existing recovery component. Short history always requires two
+    gaps via the existing recovery component unless reuse_stale is enabled.
+    In that mode, recent complete cached history is eligible for collection,
+    not proof of current readiness. Short history always requires two
     fresh successful REST observations in this run. Failed/corrupt entries remain
     unresolved. The deadline is cooperative: an in-flight REST call may finish
     after it, but no new logical call is admitted then and no pass is reported.
     """
+    if reuse_stale is None:
+        reuse_stale = report.get('reuse_stale_for_collection', False) is True
     start = time.monotonic()
     report.update(active=[], eligible=[], short_history=[], unresolved=[],
                   unchecked=[], results={}, passed=False, budget_seconds=QUALIFY_SECONDS,
                   budget_exhausted=False, logical_rest_requests=0,
-                  requested_candles=0, request_limits={}, recovery_modes={})
+                  requested_candles=0, request_limits={}, recovery_modes={},
+                  local_deferrals_before_transport=0, local_deferrals_after_transport=0,
+                  deferred_history=[], reuse_stale_for_collection=bool(reuse_stale))
 
     def budget():
         if time.monotonic() - start >= QUALIFY_SECONDS:
@@ -66,7 +79,13 @@ def qualify(store, report, *, clock=recovery.now_ms, fetch=recovery.bingx_fetch,
         report['requested_candles'] += limit
         key = str(limit)
         report['request_limits'][key] = report['request_limits'].get(key, 0) + 1
-        return fetch(symbol, limit)
+        try:
+            return fetch(symbol, limit)
+        except s.RestPacingDeferred as exc:
+            key = ('local_deferrals_before_transport' if exc.before_transport
+                   else 'local_deferrals_after_transport')
+            report[key] += 1
+            raise
 
     def accounting():
         for key in ('eligible', 'short_history', 'unchecked'):
@@ -103,6 +122,23 @@ def qualify(store, report, *, clock=recovery.now_ms, fetch=recovery.bingx_fetch,
                 try:
                     now = h._timestamp(clock())
                     prior = store.load(symbol, now)
+                    if (reuse_stale and prior is not None and
+                            0 < prior['missing_hours'] <= recovery.MAX_INCREMENTAL_GAP):
+                        # Classification only. Current readiness is still a hard
+                        # gate in collect(); no stale rows reach the live detector.
+                        h._window(prior['rows'], h.CLOSED_COUNT, prior['anchor']-h.HOUR)
+                        status, mode = 'eligible', 'checkpoint_pending'
+                        attempts.append(dict(status=status, mode=mode,
+                            history_count=h.CLOSED_COUNT, reference_hour=prior['anchor'],
+                            current_history_confirmed=False, observed_ms=now))
+                        report['deferred_history'].append(symbol)
+                        report['eligible'].append(symbol)
+                        report['recovery_modes'][mode] = report['recovery_modes'].get(mode, 0)+1
+                        accounting()
+                        if len(report['results']) % 25 == 0 and round_number == 0:
+                            log(f'QUALIFY checked={report["checked_count"]}/{len(active)} '
+                                f'eligible={report["eligible_count"]} logical_rest={report["logical_rest_requests"]}')
+                        continue
                     guard = h.CLOSE_GUARD_MS - (now - h.hour(now))
                     if guard > 0 and (prior is None or not prior['ready']):
                         budget()
@@ -182,21 +218,107 @@ def qualify(store, report, *, clock=recovery.now_ms, fetch=recovery.bingx_fetch,
             f'logical_rest={report["logical_rest_requests"]} passed={report["passed"]}')
 
 
+def collection_fetch(symbol, limit):
+    """Use the same shared limiter; never bypass cooldown or transport budget."""
+    return s.bingx_with_budget('/openApi/swap/v3/quote/klines',
+                               max_wait=COLLECTION_REST_WAIT,
+                               symbol=symbol, interval='1h', limit=limit)
+
+
+class RepairJournal:
+    """Per-run append-only evidence; fsync before acknowledging a repair.
+
+    The report includes the journal so the existing artifact upload retains it.
+    Local fsync is not remote persistence; abrupt runner loss can lose it.
+    """
+    def __init__(self, directory):
+        fd, name = tempfile.mkstemp(prefix='hybrid-repair-', suffix='.jsonl', dir=directory)
+        self.path = Path(name)
+        os.close(fd)
+        self.lock = threading.Lock()
+        self.size = 0
+        self.failed = False
+
+    def __call__(self, event):
+        with self.lock:
+            try:
+                data = (json.dumps(event, sort_keys=True, allow_nan=False,
+                                   separators=(',', ':'))+'\n').encode('utf-8')
+                if self.failed or self.size + len(data) > MAX_EVIDENCE_BYTES:
+                    raise OSError('repair journal capacity or prior write failure')
+                with self.path.open('ab') as out:
+                    out.write(data)
+                    out.flush()
+                    os.fsync(out.fileno())
+                self.size += len(data)
+                return True
+            except Exception:
+                self.failed = True
+                return False
+
+    def records(self):
+        with self.lock:
+            return [json.loads(line) for line in self.path.read_text(encoding='utf-8').splitlines()]
+
+
+class DelayedAudit:
+    """Summarize historical replay without touching the live detector/zones."""
+    def __init__(self):
+        self.count = 0
+        self.extremes = Counter()
+        self.by_symbol = Counter()
+        self.max_delay_ms = 0
+        self.examples = []
+
+    def consume(self, engine):
+        for sample in engine.drain_delayed_samples(DELAYED_BATCH):
+            self.count += 1
+            self.by_symbol[sample.symbol] += 1
+            self.max_delay_ms = max(self.max_delay_ms, sample.delay_ms)
+            direction = s.signal(sample.rsi6)
+            if direction:
+                self.extremes[direction] += 1
+                if len(self.examples) < MAX_SIGNALS:
+                    self.examples.append(dict(vars(sample), direction=direction,
+                                              audit_only=True))
+
+    def report(self):
+        return dict(evaluated=self.count, extreme_observations=dict(self.extremes),
+                    by_symbol=dict(self.by_symbol), max_delay_ms=self.max_delay_ms,
+                    extreme_examples=self.examples, production_alerts=False)
+
+
 class RecoveryAudit:
     def __init__(self, fetch, clock):
         self.fetch, self.clock = fetch, clock
         self.lock = threading.Lock()
         self.calls = Counter()
+        self.deferrals = Counter()
+        self.failures = Counter()
 
     def __call__(self, symbol, limit):
         anchor = h.hour(self.clock())
         with self.lock:
             self.calls[(anchor, symbol, limit)] += 1
-        return self.fetch(symbol, limit)
+        try:
+            return self.fetch(symbol, limit)
+        except s.RestPacingDeferred as exc:
+            with self.lock:
+                if exc.before_transport:
+                    self.deferrals[(anchor, symbol, limit)] += 1
+                else:
+                    self.failures[(anchor, symbol, limit)] += 1
+            raise
+        except Exception:
+            with self.lock:
+                self.failures[(anchor, symbol, limit)] += 1
+            raise
 
     def records(self):
         with self.lock:
-            return [{'anchor': a, 'symbol': x, 'limit': n, 'count': c}
+            return [{'anchor': a, 'symbol': x, 'limit': n, 'count': c,
+                     'deferred_before_transport': self.deferrals[(a,x,n)],
+                     'failed_calls': self.failures[(a,x,n)]}
                     for (a, x, n), c in sorted(self.calls.items())]
 
 
@@ -289,6 +411,7 @@ class Reader:
         except Exception as exc:
             self.error = f'{type(exc).__name__}: {exc}'[:300]
             self.failed.set()
+            self.engine.invalidate_stream(self.symbols)
         finally:
             if ws is not None:
                 try:
@@ -319,7 +442,7 @@ def full_ready(snapshot, symbols):
 
 
 def collect(store, symbols, report, *, clock=recovery.now_ms,
-            fetch=recovery.bingx_fetch, connect=None):
+            fetch=collection_fetch, connect=None):
     import websocket
     connect = websocket.create_connection if connect is None else connect
     symbols = tuple(symbols)
@@ -327,7 +450,10 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
     audit = RecoveryAudit(fetch, clock)
     stop = threading.Event()
     detector = HybridSignals(symbols, clock=clock)
-    engine = hybrid.HybridEngine(store, symbols, fetch=audit, clock=clock, workers=8)
+    journal = RepairJournal(store.path.parent)
+    delayed = DelayedAudit()
+    engine = hybrid.HybridEngine(store, symbols, fetch=audit, clock=clock, workers=8,
+                                 record_evidence=journal)
     readers = [Reader(g, engine, detector, stop, connect=connect, clock=clock) for g in groups]
     threads = [threading.Thread(target=r.run, name=f'hybrid-ws-{i}', daemon=True)
                for i, r in enumerate(readers)]
@@ -336,7 +462,10 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
     final = None
     started = time.monotonic()
     next_log = started
-    report.update(passed=False, boundary_ms=None, groups=[], checks={})
+    report.update(passed=False, boundary_ms=None, groups=[], checks={},
+                  continuity_target_ms=CONTINUITY_TARGET_MS,
+                  ws_finality_proven=False, production_ready=False)
+    max_quarantined = 0
     try:
         for t in threads:
             t.start()
@@ -346,8 +475,10 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
             engine.service()
             snap = engine.snapshot()
             now = h._timestamp(clock())
-            if snap['quarantined']:
-                raise RuntimeError('confirmed history conflict')
+            max_quarantined = max(max_quarantined, len(snap['quarantined']))
+            delayed.consume(engine)
+            # Quarantine is per symbol. Keep healthy symbols running; the
+            # full_ready gate still refuses any unresolved conflict.
             ready = full_ready(snap, symbols) and all(r.acked.is_set() for r in readers)
             if (boundary is None and ready and snap['anchor'] == h.hour(now)
                     and all(r.covered(snap['anchor']) for r in readers)):
@@ -367,7 +498,8 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
                     break
             if time.monotonic() >= next_log:
                 log(f'PROGRESS ready={len(snap["ready"])}/{len(symbols)} '
-                    f'fresh_rsi={len(snap["fresh_rsi"])}/{len(symbols)} boundary={boundary}')
+                    f'fresh_rsi={len(snap["fresh_rsi"])}/{len(symbols)} boundary={boundary} '
+                    f'quarantined={len(snap["quarantined"])} delayed={delayed.count}')
                 next_log = time.monotonic() + 30
             stop.wait(.25)
         else:
@@ -383,6 +515,9 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
             # Do not claim a coherent final state while a reader is alive.
             raise RuntimeError('reader shutdown timeout')
         try:
+            # Readers are stopped. Flush bounded audit batches before closing.
+            while engine.snapshot()['delayed_pending']:
+                delayed.consume(engine)
             final = engine.snapshot()
         finally:
             engine.close()
@@ -390,7 +525,18 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
         report['signals'] = detector.snapshot()
         report['final'] = final
         report['recovery_requests'] = audit.records()
-    if report.get('error') or before is None or final is None or boundary is None:
+        report['delayed_audit'] = delayed.report()
+        report['max_quarantined'] = max(max_quarantined, len(final['quarantined']))
+        report['duration_seconds'] = round(time.monotonic()-started, 3)
+        try:
+            report['repair_evidence'] = journal.records()
+        except (OSError, ValueError) as exc:
+            journal.failed = True
+            report['repair_evidence_error'] = str(exc)[:300]
+        report['repair_journal_ok'] = not journal.failed
+        # Keep the durable local journal until workflow artifact upload.
+        report['repair_journal_file'] = journal.path.name
+    if final is None:
         return False
     counts = report['signals']['counts']
     samples = Counter()
@@ -399,17 +545,26 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
     after_calls = Counter()
     for row in report['recovery_requests']:
         if row['anchor'] == boundary:
-            after_calls[(row['symbol'], row['limit'])] += row['count']
+            after_calls[(row['symbol'], row['limit'])] += row['count'] - row['deferred_before_transport']
     report['post_rollover_requests'] = sum(after_calls.values())
     first = {x: r.first_sample_ms[(boundary, x)] - boundary
              for r in readers for x in r.symbols if (boundary, x) in r.first_sample_ms}
     report['post_rollover_first_sample_ms'] = first
     report['post_rollover_last_symbol_ready_ms'] = max(first.values(), default=None)
     report['rsi_coverage_pct'] = 100 * len(final['fresh_rsi']) / len(symbols)
-    report['rollover_symbols'] = sum(samples[(boundary-h.HOUR, x)] >= 2
+    report['rollover_symbols'] = (sum(samples[(boundary-h.HOUR, x)] >= 2
                                      and samples[(boundary, x)] >= 2 for x in symbols)
+                                  if boundary is not None else 0)
+    report['continuity_target_met'] = (len(first) == len(symbols) and
+                                      max(first.values(), default=0) <= CONTINUITY_TARGET_MS)
+    report['rollover_within_target_count'] = sum(v <= CONTINUITY_TARGET_MS for v in first.values())
+    report['post_rollover_first_sample_missing'] = sorted(set(symbols)-set(first))
+    report['buffer_loss_count'] = sum(final['buffer_dropped'].values()) + sum(final['delayed_dropped'].values())
+    report['exact_incremental_requests'] = after_calls == Counter({(x,3):1 for x in symbols})
     report['observed_live_entries'] = {d: counts[d.lower()+'_entries'] for d in ('LONG','SHORT')}
     report['both_live_directions_observed'] = all(report['observed_live_entries'].values())
+    if report.get('error') or before is None or boundary is None:
+        return False
     try:
         replay = probe.reference_check(store, final, symbols)
         report['max_replay_delta'] = max(replay.values())
@@ -423,7 +578,22 @@ def collect(store, symbols, report, *, clock=recovery.now_ms,
         all_acknowledged=all(r.acked.is_set() for r in readers),
         no_socket_errors=not any(r.failed.is_set() for r in readers),
         heartbeats_balanced=all(r.ping > 0 and r.ping == r.pong for r in readers),
-        exact_incremental_requests=after_calls == Counter({(x,3):1 for x in symbols}),
+        # Normal path is one three-row fetch. Allow bounded documented repair
+        # and fallback instead of requiring an impossible exact count after a
+        # genuine conflict. Keep the exact count as a separate report metric.
+        bounded_post_requests=(all(n in (3, h.WINDOW_COUNT) for _, n in after_calls)
+            and all(1 <= sum(c for (y, _), c in after_calls.items() if y == x) <= 12
+                    for x in symbols)
+            and all(y in symbols for y, _ in after_calls)
+            and (report['exact_incremental_requests'] or bool(final['conflicts'])
+                 or any(row['failed_calls'] for row in report['recovery_requests']
+                        if row['anchor'] == boundary)
+                 or final['recovery_modes'].get('full_fallback',0) > 0)),
+        repair_journal_ok=report['repair_journal_ok'],
+        no_buffer_loss=report['buffer_loss_count'] == 0 and not final['buffer_pending'],
+        delayed_accounted=(delayed.count == sum(final['delayed_evaluated'].values())
+                           and not any(final['delayed_errors'].values())
+                           and final['delayed_pending'] == 0),
         all_samples_checked=counts['accepted'] == sum(final['evaluated'].values()) == sum(samples.values())
             and counts['invalid'] == 0,
         final_zones_match=all(report['signals']['zones'][x] == s.signal(final['fresh_rsi'][x]['rsi6'])
@@ -441,7 +611,8 @@ def run(report_path=REPORT, *, history_db=None):
     if history_db is not None and Path(report_path).resolve() == Path(history_db).resolve():
         raise ValueError('report must not overwrite diagnostic history')
     report = {'version': VERSION, 'passed': False, 'production_alerts': False,
-              'qualification': {}, 'collection': {}, 'stage': 'qualification'}
+              'production_ready': False,
+              'qualification': {'reuse_stale_for_collection': True}, 'collection': {}, 'stage': 'qualification'}
     started = time.monotonic()
     before = probe.transport_counts()
     try:
@@ -474,6 +645,8 @@ def run(report_path=REPORT, *, history_db=None):
                 raise RuntimeError('universe or short-history eligibility changed; repeat audit')
             report['passed'] = True
             report['stage'] = 'complete'
+            report['continuity_target_met'] = report['collection']['continuity_target_met']
+            report['production_ready'] = False
             report['both_live_directions_observed'] = report['collection']['both_live_directions_observed']
     except Exception as exc:
         report['error'] = f'{type(exc).__name__}: {exc}'[:500]
