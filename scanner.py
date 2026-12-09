@@ -12,8 +12,9 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from monitor import ScanMonitor
-from rest_rate_limiter import AdaptiveRestLimiter, retry_after_seconds
+from rest_rate_limiter import AdaptiveRestLimiter, PacingDeferred, retry_after_seconds
 
+REST_INTEGRATION_VERSION = 'V1.6.6.7.4-B'
 BASE = 'https://open-api.bingx.com'
 HOUR = 3_600_000
 TZ = timezone(timedelta(hours=3))
@@ -80,12 +81,17 @@ def market_progress():
     with CACHE_LOCK:
         counters = {k: METRICS.get(k, 0) for k in (
             'rest_attempts', 'rest_retries', 'rest_rate_limits', 'bulk_hits',
-            'incremental_hits', 'full_history_hits', 'bulk_fetch_failed')}
+            'incremental_hits', 'full_history_hits', 'bulk_fetch_failed',
+            'rest_pacing_deferred_before_transport',
+            'rest_pacing_deferred_after_transport')}
     state = REST_LIMITER.snapshot()
     event('INFO', 'MARKET METRICS ' + ' '.join(f'{k.upper()}={v}' for k, v in counters.items())
           + f' REST_INTERVAL={state["interval_seconds"]:.3f}'
           + f' REST_COOLDOWN={state["cooldown_remaining_seconds"]:.3f}'
-          + f' REST_DEFERRED={state["deferred"]}')
+          + f' REST_DEFERRED={state["deferred"]}'
+          + f' REST_QUEUED={state["queued"]}'
+          + f' REST_IN_FLIGHT={state["in_flight"]}'
+          + f' REST_WAIT_MEAN={state["admission_wait_mean_seconds"]:.3f}')
 
 
 def track_delivery(monitor, future):
@@ -99,12 +105,46 @@ def track_delivery(monitor, future):
     event('INFO', 'DELIVERY ' + ' '.join(f'{k.upper()}={v}' for k, v in sorted(counters.items())))
 
 
-def bingx(path, **params):
-    """V1.6.4.3: all public REST attempts share one adaptive limiter.
+class RestPacingDeferred(RuntimeError):
+    """Admission was deferred locally, with transport history preserved.
 
-    A pacing timeout defers the request without starting transport. A server
-    Retry-After longer than the local wait budget remains in force for all
-    callers. WebSocket and Telegram do not acquire this limiter.
+    A zero-attempt defer keeps the V1.6.6.7.3 coordinator's existing
+    compatibility prefix. A retry defer after transport has actually run
+    must not refund a real failed recovery attempt. retry_in_seconds is
+    a lower bound, never permission to skip the shared limiter.
+    """
+    def __init__(self, reason, retry_in_seconds, attempts_started, last):
+        self.reason = reason
+        self.retry_in_seconds = retry_in_seconds
+        self.attempts_started = attempts_started
+        self.last = last
+        self.before_transport = attempts_started == 0
+        prefix = ('REST pacing wait budget exceeded;' if self.before_transport
+                  else 'REST transport retry deferred: pacing wait budget exceeded;')
+        super().__init__(f'{prefix} last={last}; reason={reason}')
+
+
+def rest_admission_hint():
+    """Non-reserving scheduler hint; never authorizes a network request."""
+    return REST_LIMITER.admission_hint()
+
+
+def bingx(path, **params):
+    """V1.6.6.7.4-B: all public REST attempts share one FIFO limiter.
+
+    Keep the legacy caller API and retry budget. The optional bounded entry
+    point below permits a coordinator to avoid long local admission waits.
+    No REST pacing is applied to WebSocket or Telegram.
+    """
+    return bingx_with_budget(path, max_wait=REST_MAX_PACING_WAIT, **params)
+
+
+def bingx_with_budget(path, *, max_wait, **params):
+    """Same REST transport, with an explicit per-attempt admission budget.
+
+    A local admission failure never starts transport or increments the
+    transport counters. A server Retry-After always remains in force.
+    This is not a whole-call timeout: network and retry time are separate.
     """
     url = BASE + path + ('?' + urlencode(params) if params else '')
     last = 'unknown'
@@ -112,11 +152,18 @@ def bingx(path, **params):
     for attempt in range(3):
         wait_start = time.monotonic()
         try:
-            permit = limiter.acquire(max_wait=REST_MAX_PACING_WAIT)
+            permit = limiter.acquire(max_wait=max_wait)
         except TimeoutError as exc:
+            # Only admission timeouts belong here, never urlopen timeouts.
+            reason = exc.reason if isinstance(exc, PacingDeferred) else 'unknown'
+            delay = exc.retry_in_seconds if isinstance(exc, PacingDeferred) else 0.0
             count('rest_pacing_deferred')
-            event('WARNING', f'BingX REST pacing deferred endpoint={path}')
-            raise RuntimeError(f'REST pacing wait budget exceeded; last={last}') from exc
+            count('rest_pacing_deferred_before_transport' if attempt == 0
+                  else 'rest_pacing_deferred_after_transport')
+            event('WARNING', f'BingX REST pacing deferred endpoint={path}'
+                  f' reason={reason} retry_in_seconds={delay:.3f}'
+                  f' attempts_started={attempt}')
+            raise RestPacingDeferred(reason, delay, attempt, last) from exc
         finally:
             timing('rest_pacing_seconds', time.monotonic()-wait_start)
         outcome = 'failure'
