@@ -1,3 +1,4 @@
+# V1.6.6.7.7 - Root recovery diagnostics and separate continuity acceptance
 name: Alhakimi Scanner
 
 on:
@@ -230,10 +231,24 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Unit tests
+      - name: Unit tests (including root recovery regressions)
         run: |
           python -m compileall -q .
-          python -m unittest -v
+          python - <<'PYTHON'
+          import unittest
+
+          loader = unittest.TestLoader()
+          root = loader.loadTestsFromName('test_root_recovery')
+          suite = loader.discover('.')
+          total = suite.countTestCases()
+          if loader.errors or root.countTestCases() < 57 or total < 396:
+              raise SystemExit('Missing required root recovery tests')
+          print(f'ROOT TEST GATE discovered={total} root={root.countTestCases()}', flush=True)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if (not result.wasSuccessful() or result.testsRun != total
+                  or result.skipped or result.expectedFailures):
+              raise SystemExit('Required tests failed or were skipped')
+          PYTHON
           rm -f hybrid_market_report.json
 
       # Separate public-market history cache; never use production state or secrets.
@@ -313,5 +328,70 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: alhakimi-hybrid-full-market-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: hybrid_market_report.json
+          path: |
+            hybrid_market_report.json
+            hybrid-repair-*.jsonl
           if-no-files-found: warn
+
+      # A technical audit can pass while continuity is still unacceptable.
+      # Preserve the report and checkpoint first, even when this gate fails.
+      - name: Evaluate RSI6 continuity acceptance (read only)
+        if: ${{ always() && !cancelled() }}
+        run: |
+          python - <<'PYTHON'
+          import json
+          import os
+          from pathlib import Path
+
+          path = Path('hybrid_market_report.json')
+          lines = ['## V1.6.6.7.7 - Full market recovery audit']
+          accepted = False
+          try:
+              report = json.loads(path.read_text(encoding='utf-8'))
+              collection = report['collection']
+              qualification = report['qualification']
+              if (report.get('version') != 'V1.6.6.7.5'
+                      or report.get('production_alerts') is not False
+                      or report.get('production_ready') is not False):
+                  raise ValueError('unexpected report version or unsafe report flags')
+              checks = collection.get('checks', {})
+              technical = (report.get('passed') is True
+                           and report.get('stage') == 'complete'
+                           and qualification.get('passed') is True
+                           and collection.get('passed') is True
+                           and bool(checks)
+                           and all(value is True for value in checks.values()))
+              eligible = qualification.get('eligible_count', 0)
+              first = collection.get('post_rollover_first_sample_ms', {})
+              target = collection.get('continuity_target_ms')
+              last = collection.get('post_rollover_last_symbol_ready_ms')
+              continuity = (type(eligible) is int and eligible > 0
+                            and type(target) is int and target == 5000
+                            and isinstance(first, dict)
+                            and set(first) == set(qualification.get('eligible', []))
+                            and len(first) == eligible
+                            and all(type(v) is int and 0 <= v <= target
+                                    for v in first.values())
+                            and type(last) is int and last == max(first.values(), default=-1)
+                            and collection.get('continuity_target_met') is True)
+              accepted = technical and continuity
+              lines += [
+                  f'- Technical audit: {"PASS" if technical else "FAIL"}',
+                  f'- 5-second continuity target: {"PASS" if continuity else "NOT MET"}',
+                  f'- Eligible symbols: {eligible}',
+                  f'- Final RSI6 coverage (%): {collection.get("rsi_coverage_pct", "unavailable")}',
+                  f'- Rollover symbols: {collection.get("rollover_symbols", "unavailable")}',
+                  f'- Last first-sample delay (ms): {last}',
+                  f'- Buffered updates lost: {collection.get("buffer_loss_count", "unavailable")}',
+                  f'- WS close finality proven: {collection.get("ws_finality_proven", False)}',
+                  '- Production readiness: NOT APPROVED (read-only diagnostic).',
+              ]
+          except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+              lines.append(f'- Report unavailable or invalid: {type(exc).__name__}')
+          summary = '\n'.join(lines) + '\n'
+          print(summary, flush=True)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              out.write(summary)
+          if not accepted:
+              raise SystemExit('Technical audit or continuity acceptance not met; inspect artifacts')
+          PYTHON
